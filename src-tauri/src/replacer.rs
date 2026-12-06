@@ -7,7 +7,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    borrow::Cow,
+    collections::{HashMap, HashSet},
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -19,9 +20,11 @@ pub struct ReplacerRegistry {
     pub folders: HashMap<String, FolderItems>,
 }
 
+#[derive(Clone)]
 pub struct FolderItems {
     pub library: PathBuf,
     pub items: Arc<[Item]>,
+    pub folders_truncated: bool,
 }
 
 pub fn digest(bytes: &[u8]) -> String {
@@ -133,6 +136,132 @@ pub fn validate_backup_root(path: &Path, library: Option<&Path>) -> Result<PathB
     Ok(root)
 }
 
+fn backup_folder(root: &Path, library: &Path, folder: &str) -> Result<PathBuf> {
+    validate_id(folder)?;
+    let folder = validate_backup_root(root, Some(library))?.join(folder);
+    match fs::symlink_metadata(&folder) {
+        Ok(_) if dunce::canonicalize(&folder)? != folder => {
+            return Err(AppError::new(403, "Backup directory escaped its root"));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(folder)
+}
+
+fn backup_name_parts(item: &Item) -> (String, String) {
+    (
+        format!("{}_{}_", item.id, sanitize_name(&item.name)),
+        format!(".{}", item.ext.trim_start_matches('.')),
+    )
+}
+
+fn history_name_parts(name: &str) -> Option<(&str, &str, &str, u64)> {
+    fn timestamp(stem: &str) -> Option<(&str, &str)> {
+        let index = stem.len().checked_sub(15)?;
+        let (prefix, stamp) = stem.split_at_checked(index)?;
+        if prefix.ends_with('_')
+            && stamp.bytes().enumerate().all(|(i, c)| {
+                if i == 8 {
+                    c == b'_'
+                } else {
+                    c.is_ascii_digit()
+                }
+            })
+        {
+            return Some((prefix, stamp));
+        }
+        None
+    }
+
+    let (stem, suffix) = name.split_at(name.rfind('.')?);
+    if let Some((prefix, stamp)) = timestamp(stem) {
+        return Some((prefix, suffix, stamp, 0));
+    }
+    let (stem, generation) = stem.rsplit_once('_')?;
+    let generation = generation.parse().ok()?;
+    let (prefix, stamp) = timestamp(stem)?;
+    Some((prefix, suffix, stamp, generation))
+}
+
+fn original_name_key(name: &str) -> Cow<'_, str> {
+    if cfg!(windows) {
+        Cow::Owned(name.to_uppercase())
+    } else {
+        Cow::Borrowed(name)
+    }
+}
+
+pub(crate) struct BackupIndex {
+    folder: PathBuf,
+    originals: HashMap<String, HashSet<String>>,
+    histories: HashMap<(String, String), HashSet<String>>,
+}
+
+impl BackupIndex {
+    pub(crate) fn read(root: &Path, library: &Path, folder: &str) -> Result<Self> {
+        let folder = backup_folder(root, library, folder)?;
+        let mut originals = HashMap::<_, HashSet<_>>::new();
+        let mut histories = HashMap::<_, HashSet<_>>::new();
+        for entry in fs::read_dir(&folder)? {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let file_type = entry.file_type()?;
+            if let Some((prefix, suffix, _, _)) = history_name_parts(&name) {
+                if file_type.is_file() {
+                    histories
+                        .entry((prefix.to_owned(), suffix.to_ascii_lowercase()))
+                        .or_default()
+                        .insert(name);
+                }
+            } else if name
+                .rsplit_once('.')
+                .is_some_and(|(stem, _)| stem.to_ascii_lowercase().ends_with("_orig"))
+                && (file_type.is_file() || (file_type.is_symlink() && entry.path().is_file()))
+            {
+                originals
+                    .entry(original_name_key(&name).into_owned())
+                    .or_default()
+                    .insert(name);
+            }
+        }
+        Ok(Self {
+            folder,
+            originals,
+            histories,
+        })
+    }
+
+    pub(crate) fn revision_status(&self, item: &Item, target: &Path) -> (bool, bool) {
+        let (prefix, suffix) = backup_name_parts(item);
+        let name = format!("{prefix}orig{suffix}");
+        let path = self.folder.join(&name);
+        let original = self
+            .originals
+            .get(original_name_key(&name).as_ref())
+            .is_some_and(|names| names.contains(&name) || (cfg!(windows) && path.is_file()));
+        let history = self.histories.get(&(prefix, suffix.to_ascii_lowercase()));
+        let backup = original || history.is_some();
+        if !backup {
+            return (false, false);
+        }
+        let undo = match Replacer::read_checkpoint(&path.with_extension("undo.json"), target) {
+            Ok(Some(saved)) => {
+                (original && saved.original_pending)
+                    || history.is_some_and(|entries| {
+                        saved.previous.iter().any(|name| entries.contains(name))
+                    })
+            }
+            Ok(None) => true,
+            Err(_) => false,
+        };
+        (true, undo)
+    }
+}
+
 impl<'a> Replacer<'a> {
     pub fn new(
         root: &Path,
@@ -141,24 +270,15 @@ impl<'a> Replacer<'a> {
         item: &'a Item,
         target: &'a Path,
     ) -> Result<Self> {
-        validate_id(folder)?;
         validate_id(&item.id)?;
-        let root = validate_backup_root(root, Some(library))?;
-        let folder = root.join(folder);
-        match fs::symlink_metadata(&folder) {
-            Ok(_) if dunce::canonicalize(&folder)? != folder => {
-                return Err(AppError::new(403, "Backup directory escaped its root"));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
+        let folder = backup_folder(root, library, folder)?;
+        let (prefix, suffix) = backup_name_parts(item);
         Ok(Self {
             folder,
             item,
             target,
-            prefix: format!("{}_{}_", item.id, sanitize_name(&item.name)),
-            suffix: format!(".{}", item.ext.trim_start_matches('.')),
+            prefix,
+            suffix,
         })
     }
 
@@ -178,15 +298,19 @@ impl<'a> Replacer<'a> {
     }
 
     fn checkpoint(&self) -> Result<Option<Checkpoint>> {
+        Self::read_checkpoint(&self.checkpoint_path(), self.target)
+    }
+
+    fn read_checkpoint(path: &Path, target: &Path) -> Result<Option<Checkpoint>> {
         let conflict =
             || AppError::conflict("Eagle undo checkpoint does not match the current item");
-        let bytes = match Self::protected_read(&self.checkpoint_path()) {
+        let bytes = match Self::protected_read(path) {
             Ok(bytes) => bytes,
             Err(e) if e.status == 404 => return Ok(None),
             Err(_) => return Err(conflict()),
         };
         let saved: Checkpoint = serde_json::from_slice(&bytes).map_err(|_| conflict())?;
-        if saved.path != self.target || validate_sha(&saved.sha256).is_err() {
+        if saved.path != target || validate_sha(&saved.sha256).is_err() {
             return Err(conflict());
         }
         Ok(Some(saved))
@@ -207,33 +331,12 @@ impl<'a> Replacer<'a> {
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
-            let Some(tail) = name.strip_prefix(&self.prefix) else {
-                continue;
-            };
-            let tail = tail.to_ascii_lowercase();
-            let Some(stamped) = tail.strip_suffix(&self.suffix.to_ascii_lowercase()) else {
-                continue;
-            };
-            let Some(stamp) = stamped.get(..15) else {
-                continue;
-            };
-            if !stamp.bytes().enumerate().all(|(i, c)| {
-                if i == 8 {
-                    c == b'_'
-                } else {
-                    c.is_ascii_digit()
-                }
-            }) {
-                continue;
+            if let Some((prefix, suffix, stamp, generation)) = history_name_parts(&name)
+                && prefix == self.prefix
+                && suffix.eq_ignore_ascii_case(&self.suffix)
+            {
+                found.push((stamp.to_owned(), generation, name));
             }
-            let generation = match &stamped[15..] {
-                "" => 0,
-                other => match other.strip_prefix('_').and_then(|n| n.parse::<u64>().ok()) {
-                    Some(n) => n,
-                    None => continue,
-                },
-            };
-            found.push((stamp.to_owned(), generation, name));
         }
         found.sort_unstable();
         Ok(found.into_iter().map(|(_, _, name)| name).collect())

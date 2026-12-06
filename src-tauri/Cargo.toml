@@ -1,6 +1,6 @@
 [package]
 name = "eagle-inpaint-replacer"
-version = "1.0.0"
+version = "1.0.1"
 license = "MIT"
 description = "Edit Eagle library images with NovelAI inpainting on Windows"
 repository = "https://github.com/hrrym/eagle-inpaint-replacer"

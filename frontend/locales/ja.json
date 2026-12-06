@@ -162,6 +162,7 @@
   "library.folder_count": "{path}（{count} 件）",
   "library.folder_error": "フォルダを取得できません。{message}",
   "library.image_count": "画像 {count} 件",
+  "library.image_count_partial": "表示中の画像 {count} 件。続きはサブフォルダを選択してください。",
   "library.images": "画像一覧",
   "library.item_error": "画像一覧を取得できません",
   "library.loading_items": "画像一覧を取得中…",

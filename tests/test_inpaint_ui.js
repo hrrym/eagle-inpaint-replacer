@@ -908,3 +908,20 @@ test("paging keeps the active folder selected and preserves the editor", async (
   assert.equal(requests.filter(({ command }) => command === "list_items").length, 1);
   assert.equal(requests.at(-1).body.offset, 50);
 });
+
+test("refresh reloads the selected shelf and labels partial results", async () => {
+  const { ui, run, responders, requests } = await setup();
+  responders.set("get_folders", { folders: [{ id: "parent", path: "Parent" }] });
+  responders.set("list_items", { items: [], folders_truncated: true });
+  await run("loadFolders()");
+  await run('loadItems("parent")');
+  const start = requests.length;
+
+  await ui.refreshFolders.handlers.click();
+
+  assert.deepEqual(requests.slice(start), [
+    { command: "get_folders", body: { query: "", refresh: true, offset: 0, limit: 50 } },
+    { command: "list_items", body: { folder_id: "parent", refresh: true } },
+  ]);
+  assert.equal(ui.itemCount.textContent, "Images shown: 0. Select a subfolder to see more.");
+});

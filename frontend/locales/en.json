@@ -162,6 +162,7 @@
   "library.folder_count": "{path} ({count})",
   "library.folder_error": "Could not load folders. {message}",
   "library.image_count": "Images: {count}",
+  "library.image_count_partial": "Images shown: {count}. Select a subfolder to see more.",
   "library.images": "Images",
   "library.item_error": "Could not load images",
   "library.loading_items": "Loading images…",

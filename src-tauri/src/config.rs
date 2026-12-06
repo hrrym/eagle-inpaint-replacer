@@ -8,6 +8,8 @@ use std::{
 };
 
 pub const EAGLE_URL: &str = "http://localhost:41595";
+pub const MAX_REQUEST_ANLAS: u64 = 500;
+pub const MAX_SESSION_ANLAS: u64 = 2_000;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
@@ -53,7 +55,7 @@ pub struct ConfigStore {
 impl ConfigStore {
     pub fn open(path: PathBuf, legacy_path: Option<&Path>) -> Result<Self> {
         let mut migrated = false;
-        let value = match fs::read(&path) {
+        let mut value: Config = match fs::read(&path) {
             Ok(data) => serde_json::from_slice(&data)
                 .map_err(|_| AppError::invalid("Invalid native configuration"))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -73,6 +75,8 @@ impl ConfigStore {
             }
             Err(e) => return Err(e.into()),
         };
+        value.request_anlas_cap = value.request_anlas_cap.min(MAX_REQUEST_ANLAS);
+        value.session_anlas_cap = value.session_anlas_cap.min(MAX_SESSION_ANLAS);
         let store = Self {
             path,
             legacy_path: legacy_path.map(Path::to_owned),
