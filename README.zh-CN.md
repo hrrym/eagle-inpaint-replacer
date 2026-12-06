@@ -2,6 +2,8 @@
 
 [English](README.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md) | [한국어](README.ko.md)
 
+![Eagle Inpaint Replacer](assets/banner.jpg)
+
 Eagle Inpaint Replacer 是一款 Windows 桌面应用，可用 NovelAI V5 局部重绘编辑 Eagle 库中的图像。你可以在独立的图层绘制蒙版与底色，生成 1–4 张候选图，对比蒙版周围修改前后的效果，并将候选图用作临时底图以继续编辑。
 
 本项目为非官方项目，与 NovelAI（Anlatan）和 Eagle（OGDesign）均无隶属或合作关系。

@@ -2,6 +2,8 @@
 
 [English](README.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md) | [한국어](README.ko.md)
 
+![Eagle Inpaint Replacer](assets/banner.jpg)
+
 Eagle Inpaint Replacer は、Eagle ライブラリの画像を NovelAI V5 のインペイントで編集できる Windows アプリです。マスクと下塗りを別々のレイヤーに描き、候補を 1〜4 枚生成してマスク周辺の変更前後を比較できます。生成候補を仮ベースにして編集を続けることもできます。
 
 本プロジェクトは非公式で、NovelAI（Anlatan）および Eagle（OGDesign）とは提携していません。

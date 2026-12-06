@@ -2,6 +2,8 @@
 
 [English](README.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md) | [한국어](README.ko.md)
 
+![Eagle Inpaint Replacer](assets/banner.jpg)
+
 Eagle Inpaint Replacer is a Windows desktop app for editing images in an Eagle library with NovelAI V5 inpainting. Paint a mask and optional underpaint on separate layers, generate one to four candidates, compare the masked area before and after, and use a candidate as a temporary base for further editing.
 
 This is an unofficial project independent of NovelAI (Anlatan) and Eagle (OGDesign).
