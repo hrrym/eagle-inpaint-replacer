@@ -1,11 +1,15 @@
 use crate::{
     candidates::{Batch, Candidates, unix_now},
-    config::{ConfigStore, Credentials},
-    eagle::{self, Eagle, Folder, Item, item_path, validate_id},
+    config::{ConfigStore, Credentials, MAX_REQUEST_ANLAS, MAX_SESSION_ANLAS},
+    eagle::{
+        self, Eagle, Folder, Item, MAX_SHELF_FOLDERS, item_path, item_path_in_library, validate_id,
+    },
     error::{AppError, Result, redact, redact_json},
     imaging::{self, Prepared},
     nai::{self, InpaintBackend, Request, Subscription},
-    replacer::{self, FolderItems, Replacer, ReplacerRegistry, UndoMode, digest, validate_sha},
+    replacer::{
+        self, BackupIndex, FolderItems, Replacer, ReplacerRegistry, UndoMode, digest, validate_sha,
+    },
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -17,9 +21,6 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex as AsyncMutex;
-
-const MAX_REQUEST_ANLAS: u64 = 500;
-const MAX_SESSION_ANLAS: u64 = 2_000;
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -177,9 +178,11 @@ struct Settings {
     cost_locked: bool,
 }
 
-struct Snapshot {
-    library: PathBuf,
-    shelf: Arc<[Item]>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShelfMode {
+    Cached,
+    RefreshItems,
+    RefreshTree,
 }
 
 struct Selected {
@@ -328,6 +331,9 @@ impl AppState {
         let folders = self
             .catalog_folders(&mut catalog, &library, query.refresh)
             .await?;
+        if query.refresh {
+            catalog.registry.folders.clear();
+        }
         let terms: Vec<_> = query
             .query
             .split_whitespace()
@@ -361,58 +367,57 @@ impl AppState {
     async fn shelf(
         &self,
         folder: &str,
-        refresh: bool,
+        mode: ShelfMode,
         thumb: bool,
         estimate: bool,
-    ) -> Result<Snapshot> {
+    ) -> Result<FolderItems> {
         validate_id(folder)?;
         let mut catalog = self.catalog.lock().await;
         if estimate && let Some(cached) = catalog.registry.folders.get(folder) {
-            return Ok(Snapshot {
-                library: cached.library.clone(),
-                shelf: cached.items.clone(),
-            });
+            return Ok(cached.clone());
         }
         let library = self.library(thumb).await?;
         catalog.observe(&library);
-        if !refresh
+        if mode == ShelfMode::Cached
             && let Some(cached) = catalog.registry.folders.get(folder)
             && cached.library == library
         {
-            return Ok(Snapshot {
-                library,
-                shelf: cached.items.clone(),
-            });
+            return Ok(cached.clone());
         }
-        let folders = if refresh {
-            self.eagle.folder_tree().await?.into()
-        } else {
-            let cached = self.catalog_folders(&mut catalog, &library, false).await?;
-            if cached.iter().any(|entry| entry.id == folder) {
-                cached
-            } else {
-                self.catalog_folders(&mut catalog, &library, true).await?
-            }
-        };
-        let found = folders
+        let had_tree = catalog.folders.is_some() && mode != ShelfMode::RefreshTree;
+        let mut folders = self
+            .catalog_folders(&mut catalog, &library, !had_tree)
+            .await?;
+        let find = |folders: &[Folder]| folders.iter().position(|entry| entry.id == folder);
+        let mut index = find(&folders);
+        if index.is_none() && had_tree {
+            folders = self.catalog_folders(&mut catalog, &library, true).await?;
+            index = find(&folders);
+        }
+        let index = index.ok_or_else(|| AppError::new(404, "Eagle folder not found"))?;
+        let subtree_end = folders[index].subtree_end;
+        let end = subtree_end.min(index + MAX_SHELF_FOLDERS);
+        let ids = folders[index..end]
             .iter()
-            .find(|entry| entry.id == folder)
-            .ok_or_else(|| AppError::new(404, "Eagle folder not found"))?;
-        let shelf: Arc<[Item]> = self.eagle.items(&found.descendant_ids).await?.into();
+            .map(|entry| entry.id.clone())
+            .collect::<Vec<_>>();
+        let items = self.eagle.items(&ids).await?.into();
         if self.library(false).await? != library {
             *catalog = Catalog::default();
             return Err(AppError::conflict(
                 "Eagle library changed during item selection",
             ));
         }
-        catalog.registry.folders.insert(
-            folder.to_owned(),
-            FolderItems {
-                library: library.clone(),
-                items: shelf.clone(),
-            },
-        );
-        Ok(Snapshot { library, shelf })
+        let snapshot = FolderItems {
+            library,
+            items,
+            folders_truncated: end < subtree_end,
+        };
+        catalog
+            .registry
+            .folders
+            .insert(folder.to_owned(), snapshot.clone());
+        Ok(snapshot)
     }
 
     async fn select(
@@ -423,9 +428,14 @@ impl AppState {
         estimate: bool,
     ) -> Result<Selected> {
         validate_id(&key.item_id)?;
-        let snapshot = self.shelf(&key.folder_id, refresh, thumb, estimate).await?;
+        let mode = if refresh {
+            ShelfMode::RefreshTree
+        } else {
+            ShelfMode::Cached
+        };
+        let snapshot = self.shelf(&key.folder_id, mode, thumb, estimate).await?;
         let selected = snapshot
-            .shelf
+            .items
             .iter()
             .find(|item| item.id == key.item_id)
             .cloned()
@@ -442,22 +452,28 @@ impl AppState {
     }
 
     pub async fn list_items(&self, query: ListItems) -> Result<Value> {
-        let snapshot = self
-            .shelf(&query.folder_id, query.refresh, false, false)
-            .await?;
+        let mode = if query.refresh {
+            ShelfMode::RefreshItems
+        } else {
+            ShelfMode::Cached
+        };
+        let snapshot = self.shelf(&query.folder_id, mode, false, false).await?;
         let backup = self.backup_dir.lock().clone();
         blocking(move || {
+            let library = dunce::canonicalize(&snapshot.library)?;
+            let backups = backup.as_ref()
+                .and_then(|root| BackupIndex::read(root, &library, &query.folder_id).ok());
             let mut rows = vec![];
-            for item in snapshot.shelf.iter() {
-                let Ok(target) = item_path(&snapshot.library, item, false) else { continue; };
-                let (has_backup, can_undo) = backup.as_ref()
-                    .and_then(|p| Replacer::new(p, &snapshot.library, &query.folder_id, item, &target).ok())
-                    .map_or((false, false), |replacer| replacer.revision_status());
+            for item in snapshot.items.iter() {
+                let Ok(target) = item_path_in_library(&library, item, false) else { continue; };
+                let (has_backup, can_undo) = backups.as_ref()
+                    .map_or((false, false), |index| index.revision_status(item, &target));
                 rows.push(json!({"item_id":item.id, "name":item.name, "ext":item.ext, "width":item.width, "height":item.height,
                     "has_backup":has_backup,"can_undo_previous":can_undo,
                     "lossy_on_apply": matches!(item.ext.trim_start_matches('.').to_ascii_lowercase().as_str(), "jpg" | "jpeg")}));
             }
-            Ok(json!({"ok":true, "folder_id":query.folder_id, "items":rows}))
+            Ok(json!({"ok":true, "folder_id":query.folder_id, "items":rows,
+                "folders_truncated":snapshot.folders_truncated}))
         }).await
     }
 

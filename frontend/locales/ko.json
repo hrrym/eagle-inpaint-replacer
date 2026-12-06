@@ -162,6 +162,7 @@
   "library.folder_count": "{path}({count}개)",
   "library.folder_error": "폴더를 불러올 수 없습니다. {message}",
   "library.image_count": "이미지 {count}개",
+  "library.image_count_partial": "표시된 이미지 {count}개. 더 보려면 하위 폴더를 선택하세요.",
   "library.images": "이미지 목록",
   "library.item_error": "이미지를 불러올 수 없음",
   "library.loading_items": "이미지 불러오는 중…",

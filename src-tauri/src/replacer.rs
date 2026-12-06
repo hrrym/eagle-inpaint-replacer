@@ -7,9 +7,11 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    ffi::OsString,
     fs,
-    io::{Read, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -19,9 +21,11 @@ pub struct ReplacerRegistry {
     pub folders: HashMap<String, FolderItems>,
 }
 
+#[derive(Clone)]
 pub struct FolderItems {
     pub library: PathBuf,
     pub items: Arc<[Item]>,
+    pub folders_truncated: bool,
 }
 
 pub fn digest(bytes: &[u8]) -> String {
@@ -133,6 +137,156 @@ pub fn validate_backup_root(path: &Path, library: Option<&Path>) -> Result<PathB
     Ok(root)
 }
 
+fn backup_folder(root: &Path, library: &Path, folder: &str) -> Result<PathBuf> {
+    validate_id(folder)?;
+    let folder = validate_backup_root(root, Some(library))?.join(folder);
+    match fs::symlink_metadata(&folder) {
+        Ok(_) if dunce::canonicalize(&folder)? != folder => {
+            return Err(AppError::new(403, "Backup directory escaped its root"));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(folder)
+}
+
+fn backup_name_parts(item: &Item) -> (String, String) {
+    (
+        format!("{}_{}_", item.id, sanitize_name(&item.name)),
+        format!(".{}", item.ext.trim_start_matches('.')),
+    )
+}
+
+fn history_name_parts(name: &str) -> Option<(&str, &str, &str, u64)> {
+    fn timestamp(stem: &str) -> Option<(&str, &str)> {
+        let index = stem.len().checked_sub(15)?;
+        let (prefix, stamp) = stem.split_at_checked(index)?;
+        if prefix.ends_with('_')
+            && stamp.bytes().enumerate().all(|(i, c)| {
+                if i == 8 {
+                    c == b'_'
+                } else {
+                    c.is_ascii_digit()
+                }
+            })
+        {
+            return Some((prefix, stamp));
+        }
+        None
+    }
+
+    let (stem, suffix) = name.split_at(name.rfind('.')?);
+    if let Some((prefix, stamp)) = timestamp(stem) {
+        return Some((prefix, suffix, stamp, 0));
+    }
+    let (stem, generation) = stem.rsplit_once('_')?;
+    let generation = generation.parse().ok()?;
+    let (prefix, stamp) = timestamp(stem)?;
+    Some((prefix, suffix, stamp, generation))
+}
+
+fn original_name_key(name: &str) -> Cow<'_, str> {
+    if cfg!(windows) {
+        Cow::Owned(name.to_uppercase())
+    } else {
+        Cow::Borrowed(name)
+    }
+}
+
+pub(crate) struct BackupIndex {
+    folder: PathBuf,
+    originals: HashMap<String, HashSet<String>>,
+    histories: HashMap<(String, String), HashSet<String>>,
+    scan_incomplete: bool,
+}
+
+impl BackupIndex {
+    pub(crate) fn read(root: &Path, library: &Path, folder: &str) -> Result<Self> {
+        let folder = backup_folder(root, library, folder)?;
+        let entries = fs::read_dir(&folder).map(|entries| {
+            entries.map(|entry| {
+                let entry = entry?;
+                Ok((entry.file_name(), entry.file_type()?))
+            })
+        });
+        Ok(Self::from_entries(folder, entries))
+    }
+
+    fn from_entries(
+        folder: PathBuf,
+        entries: io::Result<impl IntoIterator<Item = io::Result<(OsString, fs::FileType)>>>,
+    ) -> Self {
+        let mut index = Self {
+            folder,
+            originals: HashMap::new(),
+            histories: HashMap::new(),
+            // Folders without backups usually have no directory to scan.
+            scan_incomplete: entries
+                .as_ref()
+                .is_err_and(|error| error.kind() != io::ErrorKind::NotFound),
+        };
+        for entry in entries.into_iter().flatten() {
+            let Ok((name, file_type)) = entry else {
+                index.scan_incomplete = true;
+                continue;
+            };
+            let Ok(name) = name.into_string() else {
+                continue;
+            };
+            if let Some((prefix, suffix, _, _)) = history_name_parts(&name) {
+                if file_type.is_file() {
+                    index
+                        .histories
+                        .entry((prefix.to_owned(), suffix.to_ascii_lowercase()))
+                        .or_default()
+                        .insert(name);
+                }
+            } else if name
+                .rsplit_once('.')
+                .is_some_and(|(stem, _)| stem.to_ascii_lowercase().ends_with("_orig"))
+                && (file_type.is_file()
+                    || (file_type.is_symlink() && index.folder.join(&name).is_file()))
+            {
+                index
+                    .originals
+                    .entry(original_name_key(&name).into_owned())
+                    .or_default()
+                    .insert(name);
+            }
+        }
+        index
+    }
+
+    pub(crate) fn revision_status(&self, item: &Item, target: &Path) -> (bool, bool) {
+        let (prefix, suffix) = backup_name_parts(item);
+        let name = format!("{prefix}orig{suffix}");
+        let path = self.folder.join(&name);
+        let indexed_original = self
+            .originals
+            .get(original_name_key(&name).as_ref())
+            .is_some_and(|names| names.contains(&name) || (cfg!(windows) && path.is_file()));
+        // A failed scan can still leave known original paths accessible.
+        let original = indexed_original || (self.scan_incomplete && path.is_file());
+        let history = self.histories.get(&(prefix, suffix.to_ascii_lowercase()));
+        let backup = original || history.is_some();
+        if !backup {
+            return (false, false);
+        }
+        let undo = match Replacer::read_checkpoint(&path.with_extension("undo.json"), target) {
+            Ok(Some(saved)) => {
+                (original && saved.original_pending)
+                    || history.is_some_and(|entries| {
+                        saved.previous.iter().any(|name| entries.contains(name))
+                    })
+            }
+            Ok(None) => true,
+            Err(_) => false,
+        };
+        (true, undo)
+    }
+}
+
 impl<'a> Replacer<'a> {
     pub fn new(
         root: &Path,
@@ -141,24 +295,15 @@ impl<'a> Replacer<'a> {
         item: &'a Item,
         target: &'a Path,
     ) -> Result<Self> {
-        validate_id(folder)?;
         validate_id(&item.id)?;
-        let root = validate_backup_root(root, Some(library))?;
-        let folder = root.join(folder);
-        match fs::symlink_metadata(&folder) {
-            Ok(_) if dunce::canonicalize(&folder)? != folder => {
-                return Err(AppError::new(403, "Backup directory escaped its root"));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
+        let folder = backup_folder(root, library, folder)?;
+        let (prefix, suffix) = backup_name_parts(item);
         Ok(Self {
             folder,
             item,
             target,
-            prefix: format!("{}_{}_", item.id, sanitize_name(&item.name)),
-            suffix: format!(".{}", item.ext.trim_start_matches('.')),
+            prefix,
+            suffix,
         })
     }
 
@@ -178,15 +323,19 @@ impl<'a> Replacer<'a> {
     }
 
     fn checkpoint(&self) -> Result<Option<Checkpoint>> {
+        Self::read_checkpoint(&self.checkpoint_path(), self.target)
+    }
+
+    fn read_checkpoint(path: &Path, target: &Path) -> Result<Option<Checkpoint>> {
         let conflict =
             || AppError::conflict("Eagle undo checkpoint does not match the current item");
-        let bytes = match Self::protected_read(&self.checkpoint_path()) {
+        let bytes = match Self::protected_read(path) {
             Ok(bytes) => bytes,
             Err(e) if e.status == 404 => return Ok(None),
             Err(_) => return Err(conflict()),
         };
         let saved: Checkpoint = serde_json::from_slice(&bytes).map_err(|_| conflict())?;
-        if saved.path != self.target || validate_sha(&saved.sha256).is_err() {
+        if saved.path != target || validate_sha(&saved.sha256).is_err() {
             return Err(conflict());
         }
         Ok(Some(saved))
@@ -207,33 +356,12 @@ impl<'a> Replacer<'a> {
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
-            let Some(tail) = name.strip_prefix(&self.prefix) else {
-                continue;
-            };
-            let tail = tail.to_ascii_lowercase();
-            let Some(stamped) = tail.strip_suffix(&self.suffix.to_ascii_lowercase()) else {
-                continue;
-            };
-            let Some(stamp) = stamped.get(..15) else {
-                continue;
-            };
-            if !stamp.bytes().enumerate().all(|(i, c)| {
-                if i == 8 {
-                    c == b'_'
-                } else {
-                    c.is_ascii_digit()
-                }
-            }) {
-                continue;
+            if let Some((prefix, suffix, stamp, generation)) = history_name_parts(&name)
+                && prefix == self.prefix
+                && suffix.eq_ignore_ascii_case(&self.suffix)
+            {
+                found.push((stamp.to_owned(), generation, name));
             }
-            let generation = match &stamped[15..] {
-                "" => 0,
-                other => match other.strip_prefix('_').and_then(|n| n.parse::<u64>().ok()) {
-                    Some(n) => n,
-                    None => continue,
-                },
-            };
-            found.push((stamp.to_owned(), generation, name));
         }
         found.sort_unstable();
         Ok(found.into_iter().map(|(_, _, name)| name).collect())
@@ -629,5 +757,77 @@ fn convert(original_bytes: &[u8], image: &image::DynamicImage, path: &Path) -> R
             Ok(output)
         }
         _ => Err(AppError::invalid("Unsupported Eagle image extension")),
+    }
+}
+
+#[cfg(test)]
+mod backup_index_tests {
+    use super::*;
+
+    fn item(id: &str) -> Item {
+        Item {
+            id: id.into(),
+            name: "Fixture".into(),
+            ext: "png".into(),
+            folders: vec![],
+            width: None,
+            height: None,
+        }
+    }
+
+    #[test]
+    fn backup_scan_keeps_entries_before_and_after_an_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = dunce::canonicalize(temp.path()).unwrap();
+        let first = "first_Fixture_20260102_030405.png";
+        let second = "second_Fixture_20260102_030405.png";
+        for name in [first, second] {
+            fs::write(folder.join(name), b"backup").unwrap();
+        }
+        let entry = |name: &str| {
+            Ok((
+                name.into(),
+                fs::metadata(folder.join(name)).unwrap().file_type(),
+            ))
+        };
+        let index = BackupIndex::from_entries(
+            folder.clone(),
+            Ok([
+                entry(first),
+                Err(io::ErrorKind::PermissionDenied.into()),
+                entry(second),
+            ]),
+        );
+        let target = folder.join("target.png");
+        assert_eq!(index.revision_status(&item("first"), &target), (true, true));
+        assert_eq!(
+            index.revision_status(&item("second"), &target),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn failed_backup_scan_checks_known_originals_and_their_checkpoints() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = dunce::canonicalize(temp.path()).unwrap();
+        fs::write(folder.join("item_Fixture_orig.png"), b"backup").unwrap();
+        let failed_scan =
+            |kind: io::ErrorKind| Err::<[io::Result<(OsString, fs::FileType)>; 0], _>(kind.into());
+        let index =
+            BackupIndex::from_entries(folder.clone(), failed_scan(io::ErrorKind::PermissionDenied));
+        let target = folder.join("target.png");
+        assert_eq!(index.revision_status(&item("item"), &target), (true, true));
+        assert_eq!(
+            index.revision_status(&item("missing"), &target),
+            (false, false)
+        );
+        fs::write(folder.join("item_Fixture_orig.undo.json"), b"invalid").unwrap();
+        assert_eq!(index.revision_status(&item("item"), &target), (true, false));
+
+        let missing = BackupIndex::from_entries(folder, failed_scan(io::ErrorKind::NotFound));
+        assert_eq!(
+            missing.revision_status(&item("item"), &target),
+            (false, false)
+        );
     }
 }

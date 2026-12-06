@@ -40,6 +40,7 @@ let activeFolder = null;
 let folderPage = { offset: 0, total: 0, next: false };
 const folderPageSize = 50;
 let items = [];
+let foldersTruncated = false;
 let folderId = "";
 let index = -1;
 let source = null;
@@ -170,7 +171,7 @@ async function loadFolders({ refresh = false, offset = 0 } = {}) {
   const query = ui.search.value.trim();
   try {
     const data = await eirIpc.invoke("get_folders", { query, refresh, offset, limit: folderPageSize });
-    if (version !== folderSearchVersion) return;
+    if (version !== folderSearchVersion) return false;
     folders = data.folders;
     folderPage = { offset: data.offset ?? 0, total: data.matched_count ?? folders.length, next: data.truncated };
     folderOptions();
@@ -178,9 +179,11 @@ async function loadFolders({ refresh = false, offset = 0 } = {}) {
       first: folderPage.offset + 1, last: folderPage.offset + folders.length, total: folderPage.total,
     }) : t("library.no_folders"));
     updateControls();
+    return true;
   } catch (error) {
     if (version === folderSearchVersion) eirI18n.bind(ui.folderHint, () =>
       t("library.folder_error", { message: eirIpc.message(error) }));
+    return false;
   }
 }
 
@@ -278,7 +281,8 @@ function renderItems() {
   });
   ui.items.replaceChildren(list);
   for (const thumbnail of entries.keys()) observer.observe(thumbnail);
-  eirI18n.bind(ui.itemCount, () => t("library.image_count", { count: items.length.toLocaleString(eirI18n.language) }));
+  eirI18n.bind(ui.itemCount, () => t(foldersTruncated ? "library.image_count_partial" : "library.image_count",
+    { count: items.length.toLocaleString(eirI18n.language) }));
 }
 
 async function loadItems(id, preferredItem, refresh = false) {
@@ -286,6 +290,7 @@ async function loadItems(id, preferredItem, refresh = false) {
   folderId = id;
   folderOptions();
   items = [];
+  foldersTruncated = false;
   renderItems();
   await selectImage(-1, true);
   if (!id) return;
@@ -294,10 +299,11 @@ async function loadItems(id, preferredItem, refresh = false) {
     const data = await eirIpc.invoke("list_items", { folder_id: id, refresh });
     if (version !== itemRequestVersion) return;
     items = data.items;
+    foldersTruncated = data.folders_truncated === true;
     renderItems();
     const position = items.findIndex(item => item.item_id === preferredItem);
     await selectImage(items.length ? Math.max(0, position) : -1, true);
-    if (!items.length) eirI18n.bind(ui.canvasHint, () => t("library.empty"));
+    if (!items.length && !foldersTruncated) eirI18n.bind(ui.canvasHint, () => t("library.empty"));
   } catch (error) {
     if (version !== itemRequestVersion) return;
     eirI18n.bind(ui.itemCount, () => t("library.item_error"));
@@ -1100,10 +1106,10 @@ ui.search.addEventListener("input", () => {
 });
 ui.refreshFolders.addEventListener("click", () => {
   if (busy || !confirmDiscard()) return;
+  clearTimeout(folderSearchTimer);
   const selected = items[index]?.item_id;
-  withBusy(async () => {
-    await loadFolders({ refresh: true });
-    if (folderId) await loadItems(folderId, selected, true);
+  return withBusy(async () => {
+    if (await loadFolders({ refresh: true }) && folderId) await loadItems(folderId, selected, true);
   });
 });
 ui.folderPagePrevious.addEventListener("click", () =>

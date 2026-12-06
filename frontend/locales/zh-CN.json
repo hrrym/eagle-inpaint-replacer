@@ -162,6 +162,7 @@
   "library.folder_count": "{path}（{count} 项）",
   "library.folder_error": "无法加载文件夹。{message}",
   "library.image_count": "图像：{count} 张",
+  "library.image_count_partial": "已显示 {count} 张图像。选择子文件夹查看更多。",
   "library.images": "图像列表",
   "library.item_error": "无法加载图像",
   "library.loading_items": "正在加载图像…",

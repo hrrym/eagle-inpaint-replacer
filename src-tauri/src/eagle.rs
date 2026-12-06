@@ -1,5 +1,8 @@
 use crate::error::{AppError, Result};
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Serialize,
+    de::{DeserializeOwned, IgnoredAny},
+};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -11,6 +14,8 @@ use unicode_casefold::UnicodeCaseFold;
 use url::Url;
 
 const PAGE: usize = 5000;
+const FOLDERS_PER_QUERY: usize = 50;
+pub const MAX_SHELF_FOLDERS: usize = 4 * FOLDERS_PER_QUERY;
 
 pub fn loopback(raw: &str) -> Result<Url> {
     let url = Url::parse(raw)
@@ -63,10 +68,16 @@ pub struct Folder {
     pub children_count: usize,
     pub total_item_count: Option<u64>,
     #[serde(skip)]
-    pub descendant_ids: Vec<String>,
+    pub subtree_end: usize,
 }
 
-fn flatten(nodes: Vec<FolderNode>, prefix: &str, depth: usize, output: &mut Vec<Folder>) {
+fn flatten(
+    nodes: Vec<FolderNode>,
+    prefix: &str,
+    depth: usize,
+    output: &mut Vec<Folder>,
+) -> Option<u64> {
+    let mut sum = Some(0_u64);
     for node in nodes {
         let path = if depth == 0 {
             node.name.clone()
@@ -78,24 +89,25 @@ fn flatten(nodes: Vec<FolderNode>, prefix: &str, depth: usize, output: &mut Vec<
         output.push(Folder {
             id: node.id,
             name: node.name,
-            path: path.clone(),
+            path: String::new(),
             depth,
             has_children: !children.is_empty(),
             children_count: children.len(),
             total_item_count: None,
-            descendant_ids: vec![],
+            subtree_end: 0,
         });
-        flatten(children, &path, depth + 1, output);
-        let count = node.count.as_f64().filter(|n| *n >= 0.0).map(|n| n as u64);
-        let total = count.and_then(|count| {
-            output[index + 1..]
-                .iter()
-                .filter(|f| f.depth == depth + 1)
-                .try_fold(count, |sum, f| sum.checked_add(f.total_item_count?))
-        });
-        output[index].descendant_ids = output[index..].iter().map(|f| f.id.clone()).collect();
+        let child_count = flatten(children, &path, depth + 1, output);
+        let count = node
+            .count
+            .as_u64()
+            .or_else(|| node.count.as_f64().filter(|n| *n >= 0.0).map(|n| n as u64));
+        let total = count.and_then(|count| count.checked_add(child_count?));
+        output[index].path = path;
+        output[index].subtree_end = output.len();
         output[index].total_item_count = total;
+        sum = sum.and_then(|sum| sum.checked_add(total?));
     }
+    sum
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -112,6 +124,10 @@ pub struct Item {
 }
 
 pub fn item_path(library: &Path, item: &Item, thumb: bool) -> Result<PathBuf> {
+    item_path_in_library(&dunce::canonicalize(library)?, item, thumb)
+}
+
+pub(crate) fn item_path_in_library(library: &Path, item: &Item, thumb: bool) -> Result<PathBuf> {
     validate_id(&item.id)?;
     let ext = item.ext.trim_start_matches('.');
     if item.name.contains(['/', '\\', ':', '\0'])
@@ -122,7 +138,6 @@ pub fn item_path(library: &Path, item: &Item, thumb: bool) -> Result<PathBuf> {
     {
         return Err(AppError::new(403, "Invalid Eagle file path"));
     }
-    let library = dunce::canonicalize(library)?;
     let directory = library.join("images").join(format!("{}.info", item.id));
     if dunce::canonicalize(&directory)? != directory {
         return Err(AppError::new(403, "Eagle directory escaped the library"));
@@ -196,6 +211,12 @@ pub struct Eagle {
     http: reqwest::Client,
 }
 
+#[derive(Deserialize)]
+struct Response<T> {
+    status: Option<String>,
+    data: Option<T>,
+}
+
 impl Eagle {
     pub fn new(origin: &str) -> Result<Self> {
         let origin = loopback(origin)?;
@@ -214,7 +235,7 @@ impl Eagle {
             .get(self.origin.join(path).expect("constant API path"))
     }
 
-    async fn data(request: reqwest::RequestBuilder) -> Result<Value> {
+    async fn data_as<T: DeserializeOwned>(request: reqwest::RequestBuilder) -> Result<Option<T>> {
         let response = request
             .send()
             .await
@@ -222,18 +243,17 @@ impl Eagle {
         if !response.status().is_success() {
             return Err(AppError::eagle());
         }
-        let received: Value = response.json().await.map_err(|_| AppError::eagle())?;
-        if let Some(status) = received.get("status")
-            && !status.is_null()
-            && status != "success"
-        {
+        let received: Response<T> = response.json().await.map_err(|_| AppError::eagle())?;
+        if received.status.is_some_and(|status| status != "success") {
             return Err(AppError::eagle());
         }
-        Ok(received["data"].clone())
+        Ok(received.data)
     }
 
     pub async fn library(&self) -> Result<PathBuf> {
-        let data = Self::data(self.get("/api/library/info")).await?;
+        let data: Value = Self::data_as(self.get("/api/library/info"))
+            .await?
+            .ok_or_else(AppError::eagle)?;
         let data = data.get("library").unwrap_or(&data);
         let path = data["path"]
             .as_str()
@@ -248,7 +268,7 @@ impl Eagle {
             .origin
             .join("/api/item/refreshThumbnail")
             .expect("constant API path");
-        Self::data(self.http.post(url).json(&json!({"id": id}))).await?;
+        Self::data_as::<IgnoredAny>(self.http.post(url).json(&json!({"id": id}))).await?;
         Ok(())
     }
 
@@ -260,7 +280,7 @@ impl Eagle {
         if let Some(folders) = folders {
             request = request.query(&[("folders", folders)]);
         }
-        serde_json::from_value(Self::data(request).await?).map_err(|_| AppError::eagle())
+        Self::data_as(request).await?.ok_or_else(AppError::eagle)
     }
 
     pub async fn items(&self, ids: &[String]) -> Result<Vec<Item>> {
@@ -272,7 +292,7 @@ impl Eagle {
             .cloned()
             .collect();
         let mut items = HashMap::new();
-        for chunk in ids.chunks(50) {
+        for chunk in ids.chunks(FOLDERS_PER_QUERY) {
             let filter = chunk.join(",");
             let mut page_ids = HashSet::new();
             for offset in 0.. {
@@ -304,10 +324,57 @@ impl Eagle {
     }
 
     pub async fn folder_tree(&self) -> Result<Vec<Folder>> {
-        let nodes = serde_json::from_value(Self::data(self.get("/api/folder/list")).await?)
-            .map_err(|_| AppError::eagle())?;
+        let nodes = Self::data_as(self.get("/api/folder/list"))
+            .await?
+            .ok_or_else(AppError::eagle)?;
         let mut folders = vec![];
         flatten(nodes, "", 0, &mut folders);
         Ok(folders)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flatten_builds_exclusive_subtree_ranges_and_checked_totals() {
+        let nodes = serde_json::from_value(json!([
+            {"id":"root","name":"Root","imageCount":2,"children":[
+                {"id":"branch","name":"Branch","imageCount":3,"children":[
+                    {"id":"leaf","name":"Leaf","imageCount":5}
+                ]},
+                {"id":"sibling","name":"Sibling","imageCount":7}
+            ]},
+            {"id":"unknown","name":"Unknown","imageCount":1,"children":[
+                {"id":"missing","name":"Missing","children":null}
+            ]},
+            {"id":"overflow","name":"Overflow","imageCount":u64::MAX,"children":[
+                {"id":"one","name":"One","imageCount":1}
+            ]}
+        ]))
+        .unwrap();
+        let mut folders = vec![];
+        assert_eq!(flatten(nodes, "", 0, &mut folders), None);
+        let ranges: Vec<_> = folders.iter().map(|folder| folder.subtree_end).collect();
+        assert_eq!(ranges, [4, 3, 3, 4, 6, 6, 8, 8]);
+        let totals: Vec<_> = folders
+            .iter()
+            .map(|folder| folder.total_item_count)
+            .collect();
+        assert_eq!(
+            totals,
+            [
+                Some(17),
+                Some(8),
+                Some(5),
+                Some(7),
+                None,
+                None,
+                None,
+                Some(1)
+            ]
+        );
+        assert_eq!(folders[2].path, "Root/Branch/Leaf");
     }
 }

@@ -117,6 +117,7 @@ output { color: var(--accent); font-variant-numeric: tabular-nums; white-space: 
 #settingsDialog { width: min(540px, calc(100% - 32px)); max-height: calc(100% - 32px); }
 .generation-options { display: flex; flex-wrap: wrap; gap: 8px; }
 .generation-options > .field { flex: 1 1 7em; }
+.generation-options > .field:has(#sampler) { flex-basis: 12em; }
 .settings-content, .settings-section { display: grid; gap: 10px; }
 .settings-section { border-top: 1px solid var(--border); padding-top: 10px; }
 .settings-section h3, .settings-section dl, .settings-section dd { margin: 0; }

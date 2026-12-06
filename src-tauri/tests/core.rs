@@ -1525,3 +1525,166 @@ async fn all_folders_are_searchable_and_pageable() {
     assert_eq!(server.count("/api/folder/list"), 1);
     assert_eq!(server.count("/api/item/list"), 0);
 }
+
+#[tokio::test]
+async fn refresh_reuses_the_folder_tree_and_queries_only_the_selected_subtree() {
+    let fixture = Fixture::new().await;
+    let state = fixture.state(false);
+    state.get_folders(FolderQuery::default()).await.unwrap();
+    state
+        .list_items(ListItems {
+            folder_id: "root".into(),
+            refresh: false,
+        })
+        .await
+        .unwrap();
+    fixture.eagle.seen.lock().clear();
+    fixture.member.store(false, Ordering::SeqCst);
+
+    state
+        .get_folders(FolderQuery {
+            refresh: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let items = state
+        .list_items(ListItems {
+            folder_id: "root".into(),
+            refresh: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(items["items"], json!([]));
+    assert_eq!(items["folders_truncated"], false);
+    assert_eq!(fixture.eagle.count("/api/folder/list"), 1);
+    assert_eq!(fixture.eagle.count("/api/item/list"), 1);
+    assert_eq!(fixture.eagle.count("folders=root%2Cfolder "), 1);
+}
+
+#[tokio::test]
+async fn oversized_subtree_uses_at_most_four_folder_filters() {
+    let fixture = Fixture::new().await;
+    let library = fixture.library.clone();
+    let children: Vec<_> = (0..500)
+        .map(|i| json!({"id":format!("f{i}"),"name":format!("Folder {i}")}))
+        .collect();
+    let tree = json!([{"id":"parent","name":"Parent","children":children}]);
+    let server = Server::new(move |request| {
+        let data = if request.line.contains("/api/library/info") {
+            json!({"path": library})
+        } else if request.line.contains("/api/folder/list") {
+            tree.clone()
+        } else {
+            json!([{"id":"item1","name":"Fixture","ext":"png","folders":["parent"]}])
+        };
+        Reply::json(json!({"data":data}))
+    })
+    .await;
+    let state = eir::state::AppState::new(
+        Eagle::new(&server.origin).unwrap(),
+        Scripted::new([]),
+        ConfigStore::open(fixture.root.path().join("standalone.json"), None).unwrap(),
+        Credentials::new(None, Box::new(MemoryToken::default())).unwrap(),
+        fixture.root.path().join("cache"),
+    )
+    .unwrap();
+    let list = state
+        .list_items(ListItems {
+            folder_id: "parent".into(),
+            refresh: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(list["folders_truncated"], true);
+    assert_eq!(list["items"][0]["item_id"], "item1");
+    assert_eq!(server.count("/api/item/list"), 4);
+    assert_eq!(server.count("folders=parent%2Cf0"), 1);
+    assert_eq!(server.count("%2Cf198 "), 1);
+    assert_eq!(server.count("%2Cf199"), 0);
+    let child = state
+        .list_items(ListItems {
+            folder_id: "f499".into(),
+            refresh: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(child["folders_truncated"], false);
+    assert_eq!(server.count("folders=f499 "), 1);
+}
+
+#[tokio::test]
+async fn manually_edited_config_is_clamped_on_load() {
+    let fixture = Fixture::new().await;
+    let path = fixture.root.path().join("config.json");
+    fs::write(
+        &path,
+        br#"{"request_anlas_cap":501,"session_anlas_cap":2001}"#,
+    )
+    .unwrap();
+    let config = ConfigStore::open(path, None).unwrap().get();
+    assert_eq!(config.request_anlas_cap, 500);
+    assert_eq!(config.session_anlas_cap, 2_000);
+
+    let state = fixture.state(false);
+    let config = state.get_app_config().unwrap();
+    assert_eq!(config["request_anlas_cap"], 500);
+    assert_eq!(config["session_anlas_cap"], 2_000);
+    assert!(
+        state
+            .update_nai_settings(UpdateSettings {
+                session_anlas_cap: Some(2_001),
+                ..Default::default()
+            })
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn shelf_backup_index_matches_legacy_and_checkpoint_status() {
+    let fixture = Fixture::new().await;
+    let state = fixture.state(true);
+    let folder = fixture.backup.join("folder");
+    fs::create_dir(&folder).unwrap();
+    let previous = "item1_Fixture_20260102_030405_2.PNG";
+    fs::write(folder.join(previous), SOURCE).unwrap();
+    fs::write(folder.join("other_Fixture_orig.png"), SOURCE).unwrap();
+    fs::write(
+        folder.join("item1_Fixture_20260102_030405_invalid.png"),
+        SOURCE,
+    )
+    .unwrap();
+    let query = || ListItems {
+        folder_id: "folder".into(),
+        refresh: false,
+    };
+
+    let listed = state.list_items(query()).await.unwrap();
+    assert_eq!(listed["items"][0]["has_backup"], true);
+    assert_eq!(listed["items"][0]["can_undo_previous"], true);
+
+    let checkpoint = folder.join("item1_Fixture_orig.undo.json");
+    fs::write(
+        &checkpoint,
+        serde_json::to_vec(&json!({
+            "path": dunce::canonicalize(&fixture.original).unwrap(),
+            "sha256": digest(SOURCE),
+            "previous": [previous],
+            "original_pending": false,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let listed = state.list_items(query()).await.unwrap();
+    assert_eq!(listed["items"][0]["can_undo_previous"], true);
+
+    fs::write(&checkpoint, b"invalid checkpoint").unwrap();
+    let listed = state.list_items(query()).await.unwrap();
+    assert_eq!(listed["items"][0]["has_backup"], true);
+    assert_eq!(listed["items"][0]["can_undo_previous"], false);
+
+    fs::remove_file(folder.join(previous)).unwrap();
+    let listed = state.list_items(query()).await.unwrap();
+    assert_eq!(listed["items"][0]["has_backup"], false);
+    assert_eq!(listed["items"][0]["can_undo_previous"], false);
+}
