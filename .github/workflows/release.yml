@@ -1,0 +1,73 @@
+name: Windows release
+
+on:
+  push:
+    tags: ['v[0-9]*']
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          "$env:USERPROFILE\.cargo\bin" >> $env:GITHUB_PATH
+      - name: Verify release versions
+        working-directory: src-tauri
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if ($env:TAG -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z') {
+            throw 'Release tags must use vX.Y.Z.'
+          }
+          $metadata = cargo metadata --no-deps --locked --format-version 1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cargoVersion = ($metadata | ConvertFrom-Json).packages[0].version
+          $tauriVersion = (Get-Content -Raw -LiteralPath tauri.conf.json | ConvertFrom-Json).version
+          if ($env:TAG -cne "v$cargoVersion" -or $env:TAG -cne "v$tauriVersion") {
+            throw "Tag $env:TAG must match Cargo version $cargoVersion and Tauri version $tauriVersion."
+          }
+      - name: Build portable executable
+        working-directory: src-tauri
+        run: cargo build --release --locked --features tauri/custom-protocol
+      - name: Write SHA-256 file
+        working-directory: src-tauri/target/release
+        shell: pwsh
+        run: |
+          $name = 'eagle-inpaint-replacer.exe'
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $name).Hash.ToLowerInvariant()
+          "$hash  $name" | Set-Content -Encoding ascii SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: |
+            src-tauri/target/release/eagle-inpaint-replacer.exe
+            src-tauri/target/release/SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x64
+      - name: Publish release assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$env:TAG" eagle-inpaint-replacer.exe SHA256SUMS.txt --repo "$env:GITHUB_REPOSITORY" --verify-tag --notes "Unsigned Windows executable and SHA-256 checksum."

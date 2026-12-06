@@ -1,0 +1,333 @@
+[
+  {
+    "request": {
+      "size": [
+        64,
+        64
+      ],
+      "steps": 14,
+      "n_samples": 1,
+      "strength": 0.1,
+      "model": "nai-diffusion-5-full-inpainting",
+      "prompt": "",
+      "negative_prompt": ""
+    },
+    "status": {
+      "configured": true,
+      "anlas_balance": 1000,
+      "usage": 0,
+      "is_opus": false,
+      "opus_quota_exhausted": false
+    },
+    "expected": {
+      "estimated_anlas": 2,
+      "unit_cost": 2,
+      "opus_discount": 0,
+      "max_n_samples": 4
+    }
+  },
+  {
+    "request": {
+      "size": [
+        1024,
+        1024
+      ],
+      "steps": 14,
+      "n_samples": 4,
+      "strength": 0.65,
+      "model": "nai-diffusion-5-full-inpainting",
+      "prompt": "",
+      "negative_prompt": ""
+    },
+    "status": {
+      "configured": true,
+      "anlas_balance": 1000,
+      "usage": 50,
+      "is_opus": true,
+      "opus_quota_exhausted": false
+    },
+    "expected": {
+      "estimated_anlas": 36,
+      "unit_cost": 12,
+      "opus_discount": 1,
+      "max_n_samples": 4
+    }
+  },
+  {
+    "request": {
+      "size": [
+        1024,
+        1024
+      ],
+      "steps": 14,
+      "n_samples": 1,
+      "strength": 1,
+      "model": "nai-diffusion-5-full-inpainting",
+      "prompt": "",
+      "negative_prompt": ""
+    },
+    "status": {
+      "configured": true,
+      "anlas_balance": 1000,
+      "usage": 50,
+      "is_opus": true,
+      "opus_quota_exhausted": false
+    },
+    "expected": {
+      "estimated_anlas": 0,
+      "unit_cost": 18,
+      "opus_discount": 1,
+      "max_n_samples": 4
+    }
+  },
+  {
+    "request": {
+      "size": [
+        1024,
+        1024
+      ],
+      "steps": 50,
+      "n_samples": 4,
+      "strength": 1,
+      "model": "nai-diffusion-5-full-medium-inpainting",
+      "prompt": "",
+      "negative_prompt": ""
+    },
+    "status": {
+      "configured": true,
+      "anlas_balance": 1000,
+      "usage": 50,
+      "is_opus": true,
+      "opus_quota_exhausted": false
+    },
+    "expected": {
+      "estimated_anlas": 54,
+      "unit_cost": 18,
+      "opus_discount": 1,
+      "max_n_samples": 4
+    }
+  },
+  {
+    "request": {
+      "size": [
+        1024,
+        1024
+      ],
+      "steps": 29,
+      "n_samples": 1,
+      "strength": 0.65,
+      "model": "nai-diffusion-5-full-inpainting",
+      "prompt": "",
+      "negative_prompt": ""
+    },
+    "status": {
+      "configured": true,
+      "anlas_balance": 1000,
+      "usage": 50,
+      "is_opus": true,
+      "opus_quota_exhausted": false
+    },
+    "expected": {
+      "estimated_anlas": 21,
+      "unit_cost": 21,
+      "opus_discount": 0,
+      "max_n_samples": 4
+    }
+  },
+  {
+    "request": {
+      "size": [
+        1024,
+        1024
+      ],
+      "steps": 28,
+      "n_samples": 1,
+      "strength": 0.65,
+      "model": "nai-diffusion-5-full-inpainting",
+      "prompt": "",
+      "negative_prompt": ""
+    },
+    "status": {
+      "configured": true,
+      "anlas_balance": 1000,
+      "usage": 50,
+      "is_opus": true,
+      "opus_quota_exhausted": false
+    },
+    "expected": {
+      "estimated_anlas": 0,
+      "unit_cost": 20,
+      "opus_discount": 1,
+      "max_n_samples": 4
+    }
+  },
+  {
+    "request": {
+      "size": [
+        1024,
+        1024
+      ],
+      "steps": 14,
+      "n_samples": 1,
+      "strength": 0.65,
+      "model": "nai-diffusion-5-full-inpainting",
+      "prompt": "",
+      "negative_prompt": ""
+    },
+    "status": {
+      "configured": true,
+      "anlas_balance": 1000,
+      "usage": 50,
+      "is_opus": true,
+      "opus_quota_exhausted": true
+    },
+    "expected": {
+      "estimated_anlas": 12,
+      "unit_cost": 12,
+      "opus_discount": 0,
+      "max_n_samples": 4
+    }
+  },
+  {
+    "request": {
+      "size": [
+        1024,
+        1024
+      ],
+      "steps": 14,
+      "n_samples": 1,
+      "strength": 0.65,
+      "model": "nai-diffusion-5-full-inpainting",
+      "prompt": "",
+      "negative_prompt": ""
+    },
+    "status": {
+      "configured": true,
+      "anlas_balance": 1000,
+      "usage": 0,
+      "is_opus": true,
+      "opus_quota_exhausted": false
+    },
+    "expected": {
+      "estimated_anlas": 12,
+      "unit_cost": 12,
+      "opus_discount": 0,
+      "max_n_samples": 4
+    }
+  },
+  {
+    "request": {
+      "size": [
+        1024,
+        1088
+      ],
+      "steps": 14,
+      "n_samples": 1,
+      "strength": 0.65,
+      "model": "nai-diffusion-5-full-inpainting",
+      "prompt": "",
+      "negative_prompt": ""
+    },
+    "status": {
+      "configured": true,
+      "anlas_balance": 1000,
+      "usage": 50,
+      "is_opus": true,
+      "opus_quota_exhausted": false
+    },
+    "expected": {
+      "estimated_anlas": 13,
+      "unit_cost": 13,
+      "opus_discount": 0,
+      "max_n_samples": 1
+    }
+  },
+  {
+    "request": {
+      "size": [
+        1024,
+        1088
+      ],
+      "steps": 14,
+      "n_samples": 2,
+      "strength": 0.65,
+      "model": "nai-diffusion-5-full-inpainting",
+      "prompt": "",
+      "negative_prompt": ""
+    },
+    "status": {
+      "configured": true,
+      "anlas_balance": 1000,
+      "usage": 50,
+      "is_opus": true,
+      "opus_quota_exhausted": false
+    },
+    "expected": null
+  },
+  {
+    "request": {
+      "size": [
+        1536,
+        2048
+      ],
+      "steps": 50,
+      "n_samples": 1,
+      "strength": 1,
+      "model": "nai-diffusion-5-full-inpainting",
+      "prompt": "",
+      "negative_prompt": ""
+    },
+    "status": {
+      "configured": true,
+      "anlas_balance": 1000,
+      "usage": 0,
+      "is_opus": false,
+      "opus_quota_exhausted": false
+    },
+    "expected": null
+  },
+  {
+    "request": {
+      "size": [
+        1025,
+        1024
+      ],
+      "steps": 14,
+      "n_samples": 1,
+      "strength": 0.65,
+      "model": "nai-diffusion-5-full-inpainting",
+      "prompt": "",
+      "negative_prompt": ""
+    },
+    "status": {
+      "configured": true,
+      "anlas_balance": 1000,
+      "usage": 0,
+      "is_opus": false,
+      "opus_quota_exhausted": false
+    },
+    "expected": null
+  },
+  {
+    "request": {
+      "size": [
+        1024,
+        1024
+      ],
+      "steps": 0,
+      "n_samples": 1,
+      "strength": 0.65,
+      "model": "nai-diffusion-5-full-inpainting",
+      "prompt": "",
+      "negative_prompt": ""
+    },
+    "status": {
+      "configured": true,
+      "anlas_balance": 1000,
+      "usage": 0,
+      "is_opus": false,
+      "opus_quota_exhausted": false
+    },
+    "expected": null
+  }
+]

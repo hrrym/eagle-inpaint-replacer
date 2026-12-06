@@ -1,0 +1,6 @@
+[
+  {"id": "en", "name": "English"},
+  {"id": "ja", "name": "日本語"},
+  {"id": "zh-CN", "name": "简体中文"},
+  {"id": "ko", "name": "한국어"}
+]

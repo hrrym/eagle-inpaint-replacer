@@ -1,0 +1,11 @@
+{
+  "identifier": "main",
+  "windows": ["main"],
+  "permissions": [
+    "allow-get-folders", "allow-list-items", "allow-get-item-image", "allow-get-item-metadata",
+    "allow-get-nai-status", "allow-update-nai-settings", "allow-estimate-inpaint", "allow-generate-inpaint",
+    "allow-get-candidate-image", "allow-apply-candidate", "allow-undo-item", "allow-get-app-config",
+    "allow-set-backup-dir", "allow-choose-backup-dir", "allow-set-nai-token", "allow-clear-nai-token",
+    "core:event:allow-listen", "core:window:allow-destroy"
+  ]
+}

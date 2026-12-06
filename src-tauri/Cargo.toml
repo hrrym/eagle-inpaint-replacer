@@ -1,0 +1,49 @@
+[package]
+name = "eagle-inpaint-replacer"
+version = "1.0.0"
+license = "MIT"
+description = "Edit Eagle library images with NovelAI inpainting on Windows"
+repository = "https://github.com/hrrym/eagle-inpaint-replacer"
+edition = "2024"
+
+[lib]
+name = "eir"
+
+[build-dependencies]
+tauri-build = "2"
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+chrono = "0.4"
+dunce = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+jpeg-encoder = "0.7"
+parking_lot = "0.12"
+png = "0.18"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+tauri = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-dialog = "2"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+unicode-casefold = "0.2"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3.6.3", features = ["windows-native"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
+[profile.release]
+panic = "unwind"
+lto = "thin"
+codegen-units = 1
+strip = true

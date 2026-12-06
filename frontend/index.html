@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title data-i18n="page.title">NAI Inpainting – Eagle Inpaint Replacer</title>
+  <link rel="stylesheet" href="inpaint.css">
+  <script src="i18n.js" defer></script>
+  <script src="ipc.js" defer></script>
+  <script src="inpaint.js" defer></script>
+</head>
+<body>
+  <header class="app-header panel">
+    <h1>Eagle Inpaint Replacer</h1>
+    <button id="settingsButton" type="button" aria-haspopup="dialog" data-i18n="settings.title">Settings</button>
+  </header>
+  <p id="backupGuard" class="backup-guard" role="status" hidden></p>
+  <main class="workspace">
+    <aside class="panel library" aria-labelledby="libraryHeading">
+      <div class="panel-heading">
+        <h2 id="libraryHeading" data-i18n="library.title">Eagle folders</h2>
+        <button id="refreshFolders" type="button" data-i18n="common.refresh">Refresh</button>
+      </div>
+      <input id="search" type="search" placeholder="Search by folder name or ID" data-i18n-placeholder="library.search_placeholder" aria-label="Search folders" data-i18n-aria-label="library.search">
+      <select id="folders" aria-label="Select an Eagle folder" data-i18n-aria-label="library.select_eagle"><option value="" data-i18n="library.select">Select a folder</option></select>
+      <div class="buttons">
+        <button id="folderPagePrevious" type="button" disabled><span data-i18n="library.page_previous">Previous folders</span></button>
+        <button id="folderPageNext" type="button" disabled><span data-i18n="library.page_next">Next folders</span></button>
+      </div>
+      <p id="folderHint" class="muted" role="status"></p>
+      <div class="panel-heading list-heading">
+        <h2 id="itemCount" role="status" data-i18n="library.images">Images</h2>
+        <div class="buttons">
+          <button id="previous" type="button" title="Previous image (← / A)" data-i18n-title="image.previous_key" aria-label="Previous image" data-i18n-aria-label="image.previous" disabled>←</button>
+          <button id="next" type="button" title="Next image (→ / D)" data-i18n-title="image.next_key" aria-label="Next image" data-i18n-aria-label="image.next" disabled>→</button>
+        </div>
+      </div>
+      <ul id="items" aria-label="Images" data-i18n-aria-label="library.images"></ul>
+    </aside>
+    <section class="panel editor" aria-labelledby="imageTitle">
+      <div class="panel-heading">
+        <div class="image-info">
+          <h2 id="imageTitle" data-i18n="editor.title">Image editor</h2>
+          <p id="dimensions" class="muted"></p>
+        </div>
+        <div class="buttons">
+          <button id="zoomOut" type="button" aria-label="Zoom out" data-i18n-aria-label="editor.zoom_out" disabled>−</button>
+          <button id="fit" type="button" title="Fit to view" data-i18n-title="editor.fit_view" disabled data-i18n="editor.fit">Fit</button>
+          <button id="zoomIn" type="button" aria-label="Zoom in" data-i18n-aria-label="editor.zoom_in" disabled>＋</button>
+        </div>
+      </div>
+      <div id="temporaryBase" class="buttons" hidden>
+        <span class="badge temporary-base" role="status" data-i18n="editor.temporary">Using a temporary base (unsaved)</span>
+        <button id="restoreEagleBase" type="button" data-i18n="editor.restore_base">Return to Eagle original</button>
+      </div>
+      <fieldset id="tools" disabled>
+        <div class="buttons tool-options" aria-label="Drawing tools" data-i18n-aria-label="editor.tools">
+          <button type="button" data-tool="mask" aria-pressed="true" title="M"><span data-i18n="editor.mask_tool">Paint mask</span> <kbd>M</kbd></button>
+          <button type="button" data-tool="paint" aria-pressed="false" title="B"><span data-i18n="editor.paint_tool">Underpaint brush</span> <kbd>B</kbd></button>
+          <button type="button" data-tool="picker" aria-pressed="false" title="I / Alt + click" data-i18n-title="editor.picker_key"><span data-i18n="editor.picker">Eyedropper</span> <kbd>I</kbd></button>
+          <button type="button" data-tool="eraser" aria-pressed="false" title="E"><span data-i18n="editor.eraser">Eraser</span> <kbd>E</kbd></button>
+          <label class="color-label"><span data-i18n="editor.color">Underpaint color</span> <input id="color" type="color" value="#e1b6a3"></label>
+        </div>
+        <div class="buttons brush-options">
+          <label for="brush" id="brushLabel" data-i18n="editor.mask_brush">Mask brush</label>
+          <input id="brush" type="range" min="1" max="256" value="36" title="Brush size ([ / ])" data-i18n-title="editor.brush_size">
+          <output id="brushValue" for="brush">36 px</output>
+        </div>
+      </fieldset>
+      <div id="viewport" class="viewport" tabindex="0" aria-label="Image canvas" data-i18n-aria-label="editor.canvas">
+        <p id="canvasHint" role="status" data-i18n="editor.select_image">Select an image from the list</p>
+        <div id="imageStack" aria-label="Base image and edit layers" data-i18n-aria-label="editor.stack" hidden>
+          <canvas id="original" aria-label="Base image" data-i18n-aria-label="editor.base"></canvas>
+          <canvas id="paint" aria-label="Underpaint layer" data-i18n-aria-label="editor.paint_layer"></canvas>
+          <canvas id="mask" aria-label="Mask layer" data-i18n-aria-label="editor.mask_layer"></canvas>
+        </div>
+      </div>
+      <fieldset id="layerActions" disabled>
+        <div class="layer-actions">
+          <div class="buttons"><span class="mask-label" data-i18n="editor.mask">Mask</span>
+            <button type="button" data-undo="mask" disabled data-i18n="common.undo">Undo</button>
+            <button type="button" data-clear="mask" disabled data-i18n="common.clear">Clear</button>
+          </div>
+          <div class="buttons"><span data-i18n="editor.underpaint">Underpaint</span>
+            <button type="button" data-undo="paint" disabled data-i18n="common.undo">Undo</button>
+            <button type="button" data-clear="paint" disabled data-i18n="common.clear">Clear</button>
+          </div>
+        </div>
+      </fieldset>
+      <p class="muted editor-hint" data-i18n="editor.shortcuts">Alt + click to pick a color · Space + drag to pan · Ctrl + Z to undo on the active layer</p>
+    </section>
+    <aside class="panel generation" aria-labelledby="generationHeading">
+      <div class="panel-heading">
+        <h2 id="generationHeading" data-i18n="generation.title">NovelAI generation</h2>
+        <button id="refreshStatus" type="button" data-i18n="common.refresh">Refresh</button>
+      </div>
+      <div class="connection" aria-live="polite">
+        <strong id="connection" data-i18n="connection.checking">Checking connection…</strong>
+        <span class="muted"><span data-i18n="connection.balance">Anlas balance</span> <b id="balance">—</b></span>
+        <span class="muted"><span data-i18n="connection.battery">Opus V5 battery</span> <b id="usage">—</b></span>
+        <span id="writeMode" class="muted"></span>
+      </div>
+      <fieldset id="generationInputs">
+        <label class="field"><span data-i18n="generation.model">Model</span>
+          <select id="model">
+            <option value="nai-diffusion-5-full-inpainting">V5 Full</option>
+            <option value="nai-diffusion-5-full-medium-inpainting">V5 Full Medium</option>
+          </select>
+        </label>
+        <div class="generation-options">
+          <label class="field"><span data-i18n="generation.steps">Steps (up to 28)</span><input id="steps" type="number" min="1" max="28" step="1" value="14"></label>
+          <label class="field"><span data-i18n="generation.scale">Guidance scale</span><input id="scale" type="number" min="0" max="10" step="0.1" value="4"></label>
+          <label class="field"><span data-i18n="generation.sampler">Sampler</span>
+            <select id="sampler">
+              <option value="k_euler_ancestral">Euler Ancestral</option>
+              <option value="k_euler">Euler</option>
+              <option value="k_dpmpp_2m">DPM++ 2M</option>
+            </select>
+          </label>
+        </div>
+        <fieldset class="sample-choice">
+          <legend data-i18n="generation.samples">Images per generation</legend>
+          <div class="buttons segmented">
+            <button type="button" data-samples="1" aria-pressed="true">1</button>
+            <button type="button" data-samples="2" aria-pressed="false">2</button>
+            <button type="button" data-samples="3" aria-pressed="false">3</button>
+            <button type="button" data-samples="4" aria-pressed="false">4</button>
+          </div>
+        </fieldset>
+        <label class="check-label"><input id="crop" type="checkbox"> <span data-i18n="generation.crop">Generate around the mask (native scale)</span></label>
+        <p id="estimate" class="estimate" role="status" data-i18n="estimate.select">Select an image to estimate Anlas</p>
+        <div class="field">
+          <div class="panel-heading"><label for="strength" data-i18n="generation.strength">Inpaint strength</label><output id="strengthValue" for="strength">0.65</output></div>
+          <input id="strength" type="range" min="0.10" max="1.00" step="0.01" value="0.65">
+          <div class="presets">
+            <button type="button" data-strength="0.45" data-i18n="generation.light">0.45 Light cleanup</button>
+            <button type="button" data-strength="0.65" aria-pressed="true" data-i18n="generation.refine">0.65 Refine underpaint</button>
+            <button type="button" data-strength="0.85" data-i18n="generation.structure">0.85 Change structure</button>
+            <button type="button" data-strength="1.00" data-i18n="generation.redraw">1.00 Redraw</button>
+          </div>
+        </div>
+        <!-- Prompt presets can populate these fields here. Credentials belong on the server. -->
+        <div class="panel-heading prompt-heading">
+          <label for="prompt" data-i18n="generation.prompt">Prompt</label>
+          <button id="loadPrompt" type="button" disabled data-i18n="generation.load_prompt">Load from original</button>
+        </div>
+        <textarea id="prompt" rows="3"></textarea>
+        <label class="field"><span data-i18n="generation.negative">Negative prompt</span><textarea id="negative" rows="2" aria-describedby="mediumHint"></textarea></label>
+        <p id="mediumHint" class="muted" hidden data-i18n="generation.medium_note">Medium uses 14 steps and Euler Ancestral. Negative prompts are disabled.</p>
+        <button class="primary" id="generate" type="button" disabled data-i18n="generation.generate">Generate candidates</button>
+      </fieldset>
+      <p id="feedback" class="feedback" role="status"></p>
+      <div class="buttons recovery">
+        <button id="reloadImage" type="button" hidden data-i18n="image.reopen">Reopen image</button>
+        <button id="unlockCost" type="button" hidden data-i18n="settings.unlock">Unlock generation</button>
+      </div>
+      <section class="results" aria-labelledby="resultHeading">
+        <div class="panel-heading result-heading">
+          <h2 id="resultHeading" data-i18n="candidate.results">Candidates</h2>
+          <div class="buttons">
+            <label class="check-label"><input id="before" type="checkbox" disabled> <span data-i18n="candidate.show_before">Show before</span></label>
+            <label class="check-label"><input id="candidateZoom" type="checkbox" checked disabled> <span data-i18n="candidate.zoom">Focus on mask</span></label>
+          </div>
+        </div>
+        <p id="charge" class="muted" role="status"></p>
+        <div id="candidates" class="candidates"></div>
+        <div class="buttons restore">
+          <button id="undoFile" type="button" disabled data-i18n="mutation.undo">Undo replacement</button>
+          <button id="undoOriginal" type="button" disabled data-i18n="mutation.restore">Restore first original</button>
+        </div>
+      </section>
+    </aside>
+  </main>
+  <dialog id="settingsDialog" aria-labelledby="settingsTitle">
+    <div class="settings-content panel">
+      <div class="panel-heading">
+        <h2 id="settingsTitle" data-i18n="settings.title">Settings</h2>
+        <button id="settingsClose" type="button" autofocus data-i18n="common.close">Close</button>
+      </div>
+      <label class="field"><span data-i18n="settings.language">Language</span><select id="language"></select></label>
+      <section class="settings-section" aria-labelledby="tokenTitle">
+        <div class="panel-heading">
+          <h3 id="tokenTitle" data-i18n="settings.token">NovelAI API token</h3>
+          <output id="tokenStatus" aria-live="polite">—</output>
+        </div>
+        <form id="tokenForm" class="field" autocomplete="off">
+          <label for="tokenInput" data-i18n="settings.new_token">New token (pst-…)</label>
+          <input id="tokenInput" type="password" spellcheck="false" autocomplete="off" required disabled>
+          <div class="buttons">
+            <button id="tokenSave" type="submit" disabled data-i18n="settings.save_token">Save to Credential Manager</button>
+            <button id="tokenClear" type="button" disabled data-i18n="common.remove">Remove</button>
+            <button id="settingsTest" type="button" disabled data-i18n="settings.test_connection">Test connection</button>
+          </div>
+        </form>
+        <p id="tokenNotice" class="muted"></p>
+      </section>
+      <section class="settings-section" aria-labelledby="backupTitle">
+        <div class="panel-heading">
+          <h3 id="backupTitle" data-i18n="settings.backup">Backup folder</h3>
+          <output id="backupStatus" aria-live="polite">—</output>
+        </div>
+        <form id="backupForm" class="field">
+          <label for="backupPath" data-i18n="settings.backup_path">Backup folder path</label>
+          <input id="backupPath" type="text" spellcheck="false" required disabled>
+          <p class="muted" data-i18n="settings.backup_help">Choose a folder outside your Eagle library. The app keeps a copy of the original there before replacing it.</p>
+          <div class="buttons"><button id="backupBrowse" type="button" disabled><span data-i18n="settings.browse">Browse…</span></button><button id="backupSave" type="submit" disabled data-i18n="settings.save_backup">Confirm backup folder</button></div>
+        </form>
+        <label class="check-label"><input id="dryRun" type="checkbox" checked disabled> <span data-i18n="settings.dry_run">Preview file changes only (dry run)</span></label>
+      </section>
+      <section class="settings-section" aria-labelledby="safetyTitle">
+        <h3 id="safetyTitle" data-i18n="settings.safety">Anlas safeguards</h3>
+        <label class="check-label"><input id="paid" type="checkbox" disabled> <span data-i18n="settings.paid">Allow paid generation</span></label>
+        <form id="connectionForm" class="field">
+          <label class="field"><span data-i18n="settings.eagle_url">Eagle API URL</span><input id="settingsEagleUrl" type="url" spellcheck="false" required disabled></label>
+          <div class="generation-options">
+            <label class="field"><span data-i18n="settings.request_cap">Anlas limit per request</span><input id="requestCap" type="number" min="0" step="1" required disabled></label>
+            <label class="field"><span data-i18n="settings.session_cap">Anlas limit per session</span><input id="sessionCap" type="number" min="0" step="1" required disabled></label>
+          </div>
+          <p class="muted"><span data-i18n="settings.connection_help">Use a local HTTP address. Eagle URL changes take effect after restart. A zero Anlas limit blocks paid requests.</span></p>
+          <div class="buttons"><button id="connectionSave" type="submit" disabled><span data-i18n="settings.save_connection">Save connection and limits</span></button></div>
+        </form>
+        <dl>
+          <dt><span data-i18n="settings.lock">Generation lock</span></dt><dd id="costState">—</dd>
+        </dl>
+        <div class="buttons"><button id="settingsUnlock" type="button" disabled data-i18n="settings.unlock">Unlock generation</button></div>
+      </section>
+      <p id="settingsFeedback" class="feedback" role="status"></p>
+    </div>
+  </dialog>
+  <dialog id="candidateDialog" aria-labelledby="lightboxTitle">
+    <div class="lightbox panel">
+      <div class="panel-heading">
+        <h2 id="lightboxTitle" aria-live="polite"></h2>
+        <button id="lightboxClose" type="button" autofocus data-i18n="common.close">Close</button>
+      </div>
+      <div id="lightboxPreview" class="lightbox-preview"></div>
+      <p id="lightboxFeedback" class="feedback error" role="status"></p>
+      <div class="buttons lightbox-controls">
+        <button id="lightboxPrevious" type="button" aria-label="Previous candidate" data-i18n-aria-label="candidate.prev" title="Previous candidate (←)" data-i18n-title="candidate.prev_key">←</button>
+        <button id="lightboxNext" type="button" aria-label="Next candidate" data-i18n-aria-label="candidate.next" title="Next candidate (→)" data-i18n-title="candidate.next_key">→</button>
+        <label class="check-label"><input id="lightboxZoom" type="checkbox"> <span data-i18n="candidate.zoom">Focus on mask</span></label>
+        <label class="check-label"><input id="lightboxBefore" type="checkbox" title="Space"> <span data-i18n="candidate.show_before">Show before</span></label>
+      </div>
+      <div class="buttons lightbox-actions">
+        <button id="lightboxUseBase" type="button" data-i18n="candidate.use_base">Use as base image</button>
+        <button id="lightboxApply" class="primary" type="button" data-i18n="candidate.apply">Replace Eagle image with this candidate</button>
+      </div>
+    </div>
+  </dialog>
+</body>
+</html>

@@ -1,0 +1,5 @@
+backups/
+/config.json
+.env
+.env.*
+*.log

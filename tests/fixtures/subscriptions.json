@@ -1,0 +1,89 @@
+[
+  {
+    "payload": {
+      "trainingStepsLeft": {
+        "fixedTrainingStepsLeft": 20,
+        "purchasedTrainingSteps": 3
+      },
+      "tier": 3,
+      "accountType": 2,
+      "usage": {
+        "percent": 40,
+        "isNegative": false,
+        "purchasedPercent": null
+      }
+    },
+    "expected": {
+      "configured": true,
+      "anlas_balance": 23,
+      "usage": 40.0,
+      "is_opus": true,
+      "opus_quota_exhausted": false
+    }
+  },
+  {
+    "payload": {
+      "trainingStepsLeft": 20,
+      "tier": 3,
+      "expiresAt": 123,
+      "usage": -7
+    },
+    "expected": {
+      "configured": true,
+      "anlas_balance": 20,
+      "usage": 0.0,
+      "is_opus": false,
+      "opus_quota_exhausted": false
+    }
+  },
+  {
+    "payload": {
+      "trainingStepsLeft": 0,
+      "tier": 3,
+      "active": true,
+      "usage": {
+        "percent": "ignored",
+        "isNegative": true,
+        "purchasedPercent": 7
+      }
+    },
+    "expected": {
+      "configured": true,
+      "anlas_balance": 0,
+      "usage": 7.0,
+      "is_opus": true,
+      "opus_quota_exhausted": true
+    }
+  },
+  {
+    "payload": {
+      "trainingStepsLeft": 10000.0
+    },
+    "expected": null
+  },
+  {
+    "payload": {
+      "trainingStepsLeft": true
+    },
+    "expected": null
+  },
+  {
+    "payload": {
+      "trainingStepsLeft": {}
+    },
+    "expected": null
+  },
+  {
+    "payload": {
+      "trainingStepsLeft": -5
+    },
+    "expected": null
+  },
+  {
+    "payload": {
+      "trainingStepsLeft": 100,
+      "usage": "9"
+    },
+    "expected": null
+  }
+]
