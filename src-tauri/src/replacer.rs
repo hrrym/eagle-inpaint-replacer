@@ -9,8 +9,9 @@ use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
+    ffi::OsString,
     fs,
-    io::{Read, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -197,22 +198,46 @@ pub(crate) struct BackupIndex {
     folder: PathBuf,
     originals: HashMap<String, HashSet<String>>,
     histories: HashMap<(String, String), HashSet<String>>,
+    scan_incomplete: bool,
 }
 
 impl BackupIndex {
     pub(crate) fn read(root: &Path, library: &Path, folder: &str) -> Result<Self> {
         let folder = backup_folder(root, library, folder)?;
-        let mut originals = HashMap::<_, HashSet<_>>::new();
-        let mut histories = HashMap::<_, HashSet<_>>::new();
-        for entry in fs::read_dir(&folder)? {
-            let entry = entry?;
-            let Ok(name) = entry.file_name().into_string() else {
+        let entries = fs::read_dir(&folder).map(|entries| {
+            entries.map(|entry| {
+                let entry = entry?;
+                Ok((entry.file_name(), entry.file_type()?))
+            })
+        });
+        Ok(Self::from_entries(folder, entries))
+    }
+
+    fn from_entries(
+        folder: PathBuf,
+        entries: io::Result<impl IntoIterator<Item = io::Result<(OsString, fs::FileType)>>>,
+    ) -> Self {
+        let mut index = Self {
+            folder,
+            originals: HashMap::new(),
+            histories: HashMap::new(),
+            // Folders without backups usually have no directory to scan.
+            scan_incomplete: entries
+                .as_ref()
+                .is_err_and(|error| error.kind() != io::ErrorKind::NotFound),
+        };
+        for entry in entries.into_iter().flatten() {
+            let Ok((name, file_type)) = entry else {
+                index.scan_incomplete = true;
                 continue;
             };
-            let file_type = entry.file_type()?;
+            let Ok(name) = name.into_string() else {
+                continue;
+            };
             if let Some((prefix, suffix, _, _)) = history_name_parts(&name) {
                 if file_type.is_file() {
-                    histories
+                    index
+                        .histories
                         .entry((prefix.to_owned(), suffix.to_ascii_lowercase()))
                         .or_default()
                         .insert(name);
@@ -220,29 +245,29 @@ impl BackupIndex {
             } else if name
                 .rsplit_once('.')
                 .is_some_and(|(stem, _)| stem.to_ascii_lowercase().ends_with("_orig"))
-                && (file_type.is_file() || (file_type.is_symlink() && entry.path().is_file()))
+                && (file_type.is_file()
+                    || (file_type.is_symlink() && index.folder.join(&name).is_file()))
             {
-                originals
+                index
+                    .originals
                     .entry(original_name_key(&name).into_owned())
                     .or_default()
                     .insert(name);
             }
         }
-        Ok(Self {
-            folder,
-            originals,
-            histories,
-        })
+        index
     }
 
     pub(crate) fn revision_status(&self, item: &Item, target: &Path) -> (bool, bool) {
         let (prefix, suffix) = backup_name_parts(item);
         let name = format!("{prefix}orig{suffix}");
         let path = self.folder.join(&name);
-        let original = self
+        let indexed_original = self
             .originals
             .get(original_name_key(&name).as_ref())
             .is_some_and(|names| names.contains(&name) || (cfg!(windows) && path.is_file()));
+        // A failed scan can still leave known original paths accessible.
+        let original = indexed_original || (self.scan_incomplete && path.is_file());
         let history = self.histories.get(&(prefix, suffix.to_ascii_lowercase()));
         let backup = original || history.is_some();
         if !backup {
@@ -732,5 +757,77 @@ fn convert(original_bytes: &[u8], image: &image::DynamicImage, path: &Path) -> R
             Ok(output)
         }
         _ => Err(AppError::invalid("Unsupported Eagle image extension")),
+    }
+}
+
+#[cfg(test)]
+mod backup_index_tests {
+    use super::*;
+
+    fn item(id: &str) -> Item {
+        Item {
+            id: id.into(),
+            name: "Fixture".into(),
+            ext: "png".into(),
+            folders: vec![],
+            width: None,
+            height: None,
+        }
+    }
+
+    #[test]
+    fn backup_scan_keeps_entries_before_and_after_an_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = dunce::canonicalize(temp.path()).unwrap();
+        let first = "first_Fixture_20260102_030405.png";
+        let second = "second_Fixture_20260102_030405.png";
+        for name in [first, second] {
+            fs::write(folder.join(name), b"backup").unwrap();
+        }
+        let entry = |name: &str| {
+            Ok((
+                name.into(),
+                fs::metadata(folder.join(name)).unwrap().file_type(),
+            ))
+        };
+        let index = BackupIndex::from_entries(
+            folder.clone(),
+            Ok([
+                entry(first),
+                Err(io::ErrorKind::PermissionDenied.into()),
+                entry(second),
+            ]),
+        );
+        let target = folder.join("target.png");
+        assert_eq!(index.revision_status(&item("first"), &target), (true, true));
+        assert_eq!(
+            index.revision_status(&item("second"), &target),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn failed_backup_scan_checks_known_originals_and_their_checkpoints() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = dunce::canonicalize(temp.path()).unwrap();
+        fs::write(folder.join("item_Fixture_orig.png"), b"backup").unwrap();
+        let failed_scan =
+            |kind: io::ErrorKind| Err::<[io::Result<(OsString, fs::FileType)>; 0], _>(kind.into());
+        let index =
+            BackupIndex::from_entries(folder.clone(), failed_scan(io::ErrorKind::PermissionDenied));
+        let target = folder.join("target.png");
+        assert_eq!(index.revision_status(&item("item"), &target), (true, true));
+        assert_eq!(
+            index.revision_status(&item("missing"), &target),
+            (false, false)
+        );
+        fs::write(folder.join("item_Fixture_orig.undo.json"), b"invalid").unwrap();
+        assert_eq!(index.revision_status(&item("item"), &target), (true, false));
+
+        let missing = BackupIndex::from_entries(folder, failed_scan(io::ErrorKind::NotFound));
+        assert_eq!(
+            missing.revision_status(&item("item"), &target),
+            (false, false)
+        );
     }
 }
