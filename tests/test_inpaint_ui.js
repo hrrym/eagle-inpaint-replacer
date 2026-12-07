@@ -32,6 +32,7 @@ class Element {
     return this.children.flatMap(child => [...(child.tag === tag ? [child] : []), ...child.querySelectorAll(tag)]);
   }
   setAttribute(name, value) { this.attributes[name] = value; }
+  setPointerCapture() {}
   removeAttribute(name) { delete this[name]; }
   scrollIntoView() {}
   getContext() { return { drawImage: (...args) => this.draws.push(args), getImageData: () => ({ data: this.pixels }) }; }
@@ -67,6 +68,7 @@ async function setup(initialConfig) {
   };
   responders.set("get_folders", { ok: true, folders: [] });
   responders.set("get_nai_status", connection);
+  responders.set("discard_candidates", { ok: true });
   responders.set("get_app_config", initialConfig ?? { ok: true, backup_dir_configured: true, ...connection });
   let onClose;
   window.__TAURI__ = {
@@ -218,7 +220,8 @@ test("a temporary base protects navigation and restoring redraws the opened Eagl
   assert.deepEqual(await bitmaps[1].blob.arrayBuffer(), candidate);
   assert.equal(ui.temporaryBase.hidden, false);
   assert.equal(ui.viewport.focused, true);
-  assert.equal(ui.candidates.children.length, 0);
+  assert.equal(ui.candidates.children.length, 1);
+  assert.equal(ui.applyBase.disabled, false);
   assert.equal(run("layers.paint.history.length + layers.mask.history.length"), 0);
   assert.equal(run("maskPresent"), false);
   assert.equal(run("maskPng"), undefined);
@@ -360,7 +363,7 @@ test("generation snapshots the mask region and the candidate previews crop Befor
     updateMask(); quote = {estimated_anlas: 0}; updateControls(); generate();`);
   ui.mask.pixels.fill(0);
   run("updateMask()");
-  assert.deepEqual(JSON.parse(run("JSON.stringify(resultRegion)")), {
+  assert.deepEqual(JSON.parse(run("JSON.stringify(results[0].region)")), {
     maskBbox: { x: 30, y: 487, w: 1, h: 1 }, focusRect: { x: 0, y: 256, w: 256, h: 256 },
   });
 
@@ -388,14 +391,285 @@ test("generation snapshots the mask region and the candidate previews crop Befor
   run("clearResults()");
 });
 
+function prepareGeneration({ run, ui, responders }, cost = 0) {
+  responders.set("estimate_inpaint", { ok: true, estimated_anlas: cost, max_n_samples: 4 });
+  ui.mask.pixels = new Uint8ClampedArray(64 * 64 * 4);
+  ui.mask.pixels[3] = 128;
+  run(`folderId = "folder"; items = [{item_id:"current"}, {item_id:"other"}]; index = 0;
+    source = {width: 64, height: 64, sha: "mock"};
+    updateMask(); quote = {estimated_anlas: ${cost}}; updateControls();`);
+}
+
+function generated(id, actual = 0, retained) {
+  return { ok: true, candidates: [{ candidate_id: id }], actual_anlas: actual, retained_candidate_ids: retained };
+}
+
+test("manual Generate clicks snapshot editable inputs and dispatch serially in FIFO order", async () => {
+  const app = await setup();
+  const { ui, run, responders, requests } = app;
+  await new Promise(setImmediate);
+  prepareGeneration(app);
+  let completeFirst;
+  responders.set("generate_inpaint", () => new Promise(resolve => { completeFirst = resolve; }));
+  ui.prompt.value = "first prompt";
+  const finished = ui.generate.handlers.click();
+  await new Promise(setImmediate);
+  assert.equal(typeof completeFirst, "function");
+
+  ui.mask.pixels.fill(0);
+  ui.mask.pixels[4 * (64 * 12 + 16) + 3] = 255;
+  ui.mask.toDataURL = () => "data:image/png;base64,c2Vjb25k";
+  ui.prompt.value = "second prompt";
+  ui.scale.value = "7";
+  run("updateMask()");
+  ui.generate.handlers.click();
+  ui.prompt.value = "later edits";
+  ui.scale.value = "9";
+  assert.equal(ui.generate.textContent, "Generating… (1 queued)");
+  assert.equal(ui.cancelQueued.hidden, false);
+  assert.equal(requests.filter(request => request.command === "generate_inpaint").length, 1);
+
+  responders.set("generate_inpaint", generated("second", 0, ["first", "second"]));
+  completeFirst(generated("first"));
+  await finished;
+  const posts = requests.filter(request => request.command === "generate_inpaint");
+  assert.deepEqual(posts.map(({ body }) => [body.prompt, body.scale, body.mask_png]), [
+    ["first prompt", 4, "cG5n"], ["second prompt", 7, "c2Vjb25k"],
+  ]);
+  assert.deepEqual(JSON.parse(run("JSON.stringify(results.map(candidate => candidate.region.maskBbox))")), [
+    { x: 0, y: 0, w: 1, h: 1 }, { x: 16, y: 12, w: 1, h: 1 },
+  ]);
+  assert.equal(ui.candidates.children.length, 2);
+  assert.equal(ui.cancelQueued.hidden, true);
+  assert.equal(requests.filter(request => request.command === "get_candidate_image" && request.body.candidate_id === "first").length, 1);
+  responders.set("generate_inpaint", generated("third", 0, ["second", "third"]));
+  run("quote = {estimated_anlas: 0}; updateControls()");
+  await ui.generate.handlers.click();
+  assert.deepEqual(JSON.parse(run("JSON.stringify(results.map(candidate => candidate.candidate_id))")), ["second", "third"]);
+  await ui.candidates.children[0].querySelectorAll("button").at(-1).handlers.click();
+  assert.equal(run("results[0].candidate_id"), "third");
+  await ui.clearPool.handlers.click();
+  assert.equal(ui.candidates.children.length, 0);
+  assert.deepEqual(requests.filter(request => request.command === "discard_candidates").map(({ body }) => body.candidate_ids),
+    [["second"], ["third"]]);
+});
+
+test("the queue caps pending clicks and Cancel queued leaves the in-flight request alone", async () => {
+  const app = await setup();
+  const { ui, responders, requests } = app;
+  await new Promise(setImmediate);
+  prepareGeneration(app);
+  let complete;
+  responders.set("generate_inpaint", () => new Promise(resolve => { complete = resolve; }));
+  const finished = ui.generate.handlers.click();
+  await new Promise(setImmediate);
+  for (let i = 0; i < 8; i++) ui.generate.handlers.click();
+  assert.equal(ui.generate.textContent, "Generating… (5 queued)");
+  assert.equal(ui.generate.disabled, true);
+  ui.cancelQueued.handlers.click();
+  assert.equal(ui.generate.textContent, "Generating…");
+  assert.equal(ui.generate.disabled, false);
+  complete(generated("only"));
+  await finished;
+  assert.equal(requests.filter(request => request.command === "generate_inpaint").length, 1);
+});
+
+test("paid clicks need individual consent and reserve the active and queued Anlas", async () => {
+  const app = await setup();
+  const { ui, run, connection, responders, requests, window } = app;
+  Object.assign(connection, { allow_paid: true, anlas_balance: 10, request_anlas_cap: 4,
+    session_anlas_cap: 15, session_anlas_spent: 4 });
+  await run("refreshStatus()");
+  prepareGeneration(app, 4);
+  let complete;
+  responders.set("generate_inpaint", () => new Promise(resolve => { complete = resolve; }));
+  const consent = [];
+  window.confirm = message => { consent.push(message); return consent.length !== 2; };
+  const finished = ui.generate.handlers.click();
+  await new Promise(setImmediate);
+  ui.generate.handlers.click();
+  assert.equal(run("generationQueue.length"), 0);
+  ui.generate.handlers.click();
+  assert.equal(run("generationQueue.length"), 1);
+  assert.equal(run("reservedAnlas()"), 8);
+  assert.equal(ui.generate.disabled, true);
+  run("status.anlas_balance = 100; updateControls()");
+  assert.equal(ui.generate.disabled, true);
+  run("status.session_anlas_cap = 100; status.request_anlas_cap = 3; updateControls()");
+  assert.equal(ui.generate.disabled, true);
+  run("status.request_anlas_cap = 4; updateControls()");
+  assert.equal(ui.generate.disabled, false);
+  assert.equal(consent.length, 3);
+  assert.match(consent[2], /up to 4 Anlas/);
+
+  Object.assign(connection, { anlas_balance: 3, session_anlas_spent: 8 });
+  complete(generated("paid", 4));
+  await finished;
+  assert.equal(requests.filter(request => request.command === "generate_inpaint").length, 1);
+  assert.equal(ui.cancelQueued.hidden, true);
+  assert.match(ui.feedback.textContent, /Queued generation stopped/);
+});
+
+test("an HTTP 429 clears every pending generation without a retry", async () => {
+  const app = await setup();
+  const { ui, responders, requests } = app;
+  await new Promise(setImmediate);
+  prepareGeneration(app);
+  let complete;
+  responders.set("generate_inpaint", () => new Promise(resolve => { complete = resolve; }));
+  const finished = ui.generate.handlers.click();
+  await new Promise(setImmediate);
+  ui.generate.handlers.click();
+  ui.generate.handlers.click();
+  complete({ httpStatus: 429 });
+  await finished;
+  assert.equal(requests.filter(request => request.command === "generate_inpaint").length, 1);
+  assert.equal(ui.cancelQueued.hidden, true);
+  assert.match(ui.feedback.textContent, /rate limit/i);
+});
+
+test("changing Eagle items clears the old pool and rejects a late generation result", async () => {
+  const app = await setup();
+  const { ui, run, context, window, responders, requests } = app;
+  context.createImageBitmap = async () => ({ width: 64, height: 64 });
+  window.confirm = () => true;
+  responders.set("get_item_image:other", pngBytes);
+  await new Promise(setImmediate);
+  prepareGeneration(app);
+  run('results = [{candidate_id:"old-result"}]; renderCandidates()');
+  let complete;
+  responders.set("generate_inpaint", () => new Promise(resolve => { complete = resolve; }));
+  const finished = ui.generate.handlers.click();
+  await new Promise(setImmediate);
+  ui.generate.handlers.click();
+  await ui.next.handlers.click();
+  assert.equal(run("index"), 1);
+  assert.equal(ui.candidates.children.length, 0);
+  assert.equal(ui.cancelQueued.hidden, true);
+  complete(generated("late-result"));
+  await finished;
+  assert.equal(requests.filter(request => request.command === "generate_inpaint").length, 1);
+  assert.deepEqual(requests.filter(request => request.command === "discard_candidates").flatMap(({ body }) => body.candidate_ids),
+    ["old-result", "late-result"]);
+  assert.equal(ui.candidates.children.length, 0);
+});
+
+test("a promoted base can replace directly and a successful replacement can keep the pool", async () => {
+  const { run, ui, context, requests, responders } = await setup();
+  context.createImageBitmap = async () => ({ width: 64, height: 64 });
+  responders.set("list_items", { items: [{ item_id: "current", has_backup: true }] });
+  responders.set("get_item_image:current", pngBytes);
+  const record = { dry_run: false, item_name: "fixture", item_ext: "png" };
+  responders.set("apply_candidate", { ok: true, record, pool_cleared: false });
+  await new Promise(setImmediate);
+  await run(`folderId = "folder"; items = [{item_id:"current"}]; index = 0; source = {width:64,height:64,sha:"old"};
+    results = [{candidate_id:"base"}, {candidate_id:"alternate"}]; renderCandidates();
+    useCandidateAsBase(results[0]);`);
+  assert.equal(ui.applyBase.disabled, false);
+  await ui.applyBase.handlers.click();
+  assert.equal(run("baseCandidate"), null);
+  assert.notEqual(run("source.sha"), "old");
+  assert.equal(ui.candidates.children.length, 2);
+  assert.equal(requests.some(request => request.command === "generate_inpaint"), false);
+  assert.deepEqual(requests.find(request => request.command === "apply_candidate").body, {
+    item_id: "current", folder_id: "folder", candidate_id: "base",
+  });
+
+  responders.set("apply_candidate", { ok: true, record, pool_cleared: true });
+  await run("useCandidateAsBase(results[1])");
+  await ui.applyBase.handlers.click();
+  assert.equal(ui.candidates.children.length, 0);
+});
+
+test("replacing a promoted base waits for the active run and drops incompatible queued snapshots", async () => {
+  const app = await setup();
+  const { run, ui, context, requests, responders } = app;
+  context.createImageBitmap = async () => ({ width: 64, height: 64 });
+  responders.set("list_items", { items: [{ item_id: "current", has_backup: true }] });
+  responders.set("get_item_image:current", pngBytes);
+  responders.set("apply_candidate", { ok: true, pool_cleared: false,
+    record: { dry_run: false, item_name: "fixture", item_ext: "png" } });
+  await new Promise(setImmediate);
+  prepareGeneration(app);
+  run('baseCandidate = {candidate_id:"promoted"}; results = [baseCandidate]; renderCandidates()');
+  let complete;
+  responders.set("generate_inpaint", () => new Promise(resolve => { complete = resolve; }));
+  const finished = ui.generate.handlers.click();
+  await new Promise(setImmediate);
+  ui.generate.handlers.click();
+  const replaced = ui.applyBase.handlers.click();
+  assert.equal(requests.filter(request => request.command === "apply_candidate").length, 0);
+  complete(generated("new", 0, ["promoted", "new"]));
+  await Promise.all([finished, replaced]);
+  assert.deepEqual(requests.filter(request => ["generate_inpaint", "apply_candidate"].includes(request.command))
+    .map(({ command }) => command), ["generate_inpaint", "apply_candidate"]);
+  assert.equal(ui.cancelQueued.hidden, true);
+  assert.equal(ui.candidates.children.length, 2);
+  assert.equal(run("baseCandidate"), null);
+});
+
+test("the clear-on-replace toggle defaults on and saves its selection", async () => {
+  const { ui, requests, responders } = await setup();
+  await new Promise(setImmediate);
+  assert.equal(ui.clearPoolOnReplace.checked, true);
+  ui.settingsButton.handlers.click();
+  responders.set("update_nai_settings", { ok: true, clear_pool_on_replace: false });
+  ui.clearPoolOnReplace.checked = false;
+  await ui.clearPoolOnReplace.handlers.change();
+  assert.equal(ui.clearPoolOnReplace.checked, false);
+  assert.deepEqual(requests.filter(request => request.command === "update_nai_settings").at(-1).body,
+    { clear_pool_on_replace: false });
+});
+
+test("wheel zoom fixes the image pixel under the cursor and the brush follows zoom and pan", async () => {
+  const { ui, run } = await setup();
+  const viewport = { left: 11, top: 21, width: 402, height: 302 };
+  Object.assign(ui.viewport, { clientLeft: 1, clientTop: 1, clientWidth: 400, clientHeight: 300,
+    getBoundingClientRect: () => viewport });
+  ui.imageStack.getBoundingClientRect = () => {
+    const width = parseFloat(ui.imageStack.style.width), height = parseFloat(ui.imageStack.style.height);
+    const { x, y } = run("pan");
+    return { width, height, left: 212 - width / 2 + x, top: 172 - height / 2 + y };
+  };
+  run("source = {width:200, height:100}; fitImage()");
+  let prevented = false;
+  const pointer = { pointerType: "mouse", pointerId: 1, clientX: 112, clientY: 132,
+    preventDefault() { prevented = true; } };
+  const pixel = () => JSON.parse(run("JSON.stringify(point({clientX:112,clientY:132}))"));
+  assert.deepEqual(pixel(), { x: 50, y: 30 });
+  ui.viewport.handlers.pointermove(pointer);
+  assert.equal(ui.brushCursor.style.width, "72px");
+  ui.viewport.handlers.wheel({ ...pointer, deltaY: -1 });
+  assert.equal(prevented, true);
+  assert.deepEqual(pixel(), { x: 50, y: 30 });
+  assert.equal(ui.brushCursor.hidden, false);
+  assert.equal(ui.brushCursor.style.width, "90px");
+  run('setTool("eraser"); changeBrush(20)');
+  assert.equal(ui.brushCursor.style.width, "50px");
+  assert.equal(ui.brushCursor.dataset.eraser, true);
+
+  ui.viewport.handlers.pointerdown({ ...pointer, button: 1 });
+  assert.equal(ui.brushCursor.hidden, true);
+  const moved = { ...pointer, clientX: 132, clientY: 142 };
+  ui.viewport.handlers.pointermove(moved);
+  assert.deepEqual(JSON.parse(run("JSON.stringify(point({clientX:132,clientY:142}))")), { x: 50, y: 30 });
+  ui.viewport.handlers.pointerup(moved);
+  assert.equal(ui.brushCursor.hidden, false);
+  assert.equal(ui.brushCursor.style.left, "120px");
+  ui.viewport.handlers.pointerleave();
+  assert.equal(ui.brushCursor.hidden, true);
+  ui.fit.handlers.click();
+  assert.deepEqual(pixel(), { x: 50, y: 30 });
+});
+
 test("lightbox shortcuts stay within candidates and applying uses the currently visible candidate", async () => {
   const { ui, run, document, confirmations, requests, responders } = await setup();
   responders.set("apply_candidate", { ok: true, record: { dry_run: true, item_name: "fixture", item_ext: "png" } });
   await new Promise(setImmediate);
   run(`folderId = "fixture"; items = [{item_id:"left"}, {item_id:"current"}, {item_id:"right"}];
     index = 1; source = {width: 512, height: 768};
-    resultRegion = {focusRect: {x: 0, y: 0, w: 256, h: 256}};
-    results = [1, 2, 3, 4].map(i => ({candidate_id: "test-" + i}));
+    const region = {focusRect: {x: 0, y: 0, w: 256, h: 256}};
+    results = [1, 2, 3, 4].map(i => ({candidate_id: "test-" + i, region}));
     renderCandidates();`);
   await new Promise(setImmediate);
   const opener = ui.candidates.children[1].querySelectorAll("button")[0];

@@ -97,6 +97,17 @@ output { color: var(--accent); font-variant-numeric: tabular-nums; white-space: 
 .viewport.pan #imageStack { cursor: grab; }
 .viewport.panning #imageStack { cursor: grabbing; }
 #imageStack canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+#viewport:has(#brushCursor:not([hidden])) #imageStack { cursor: none; }
+#brushCursor {
+  position: absolute;
+  z-index: 1;
+  transform: translate(-50%, -50%);
+  border: 1px solid white;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px #171717;
+  pointer-events: none;
+}
+#brushCursor[data-eraser="true"] { border-style: dashed; }
 #mask { opacity: .48; }
 .layer-actions { display: flex; flex-wrap: wrap; gap: 8px 18px; }
 .mask-label { color: var(--accent); }

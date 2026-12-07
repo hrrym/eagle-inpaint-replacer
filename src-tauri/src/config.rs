@@ -19,6 +19,7 @@ pub struct Config {
     pub request_anlas_cap: u64,
     pub session_anlas_cap: u64,
     pub cost_locked: bool,
+    pub clear_pool_on_replace: bool,
 }
 
 impl Default for Config {
@@ -29,6 +30,7 @@ impl Default for Config {
             request_anlas_cap: 100,
             session_anlas_cap: 500,
             cost_locked: false,
+            clear_pool_on_replace: true,
         }
     }
 }

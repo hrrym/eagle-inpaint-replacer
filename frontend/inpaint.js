@@ -4,6 +4,7 @@ const ui = Object.fromEntries(Array.from(document.querySelectorAll("[id]"), el =
 const buttons = name => Array.from(document.querySelectorAll("button[data-" + name + "]"));
 const medium = "nai-diffusion-5-full-medium-inpainting";
 const maskThreshold = 128;
+const maxQueuedGenerations = 5;
 
 function feedback(message = "", error = false) {
   eirI18n.bind(ui.feedback, () => message);
@@ -32,6 +33,7 @@ let gesture = null;
 let space = false;
 let zoom = 1;
 let pan = { x: 0, y: 0 };
+let brushPointer = null;
 let maskPng;
 let maskPresent = false;
 
@@ -65,16 +67,19 @@ let thumbnailObserver;
 const thumbnailCacheLimit = 64;
 const thumbnailCache = new Map();
 const candidateUrls = new Map();
+const pendingPreviews = new WeakSet();
 let statusPending = false;
 let statusRefresh = null;
 let statusRefreshRequested = false;
 let busy = false;
+let generationActive = null;
+let generationDrain = null;
+const generationQueue = [];
 let needsReload = false;
 let results = [];
-let resultRegion = null;
 let candidateViews = [];
-let beforeUrl = "";
-let beforePending = false;
+let baseFrame = null;
+const beforeFrames = new Set();
 let lightboxIndex = 0;
 let lightboxView = null;
 let lightboxOpener = null;
@@ -105,40 +110,53 @@ function updateControls() {
   ui.steps.disabled = ui.sampler.disabled = ui.negative.disabled;
   ui.folderPagePrevious.disabled = busy || folderPage.offset === 0;
   ui.folderPageNext.disabled = busy || !folderPage.next;
-  ui.refreshStatus.disabled = busy || statusPending || settingsPending;
+  ui.refreshStatus.disabled = busy || !!generationActive || statusPending || settingsPending;
   const safety = status ?? appConfig;
-  ui.paid.disabled = busy || settingsPending || statusPending || !safety || !!safety.generating;
+  ui.paid.disabled = busy || !!generationActive || settingsPending || statusPending || !safety || !!safety.generating;
+  ui.clearPoolOnReplace.disabled = ui.paid.disabled || !appConfig;
   ui.dryRun.disabled = ui.paid.disabled;
   ui.reloadImage.hidden = !needsReload;
   ui.reloadImage.disabled = busy || !!gesture;
   ui.temporaryBase.hidden = !baseCandidate;
-  ui.restoreEagleBase.disabled = busy || !!gesture;
+  ui.restoreEagleBase.disabled = busy || !!generationActive || !!gesture;
   ui.unlockCost.hidden = !safety?.cost_locked;
-  ui.unlockCost.disabled = busy || !!gesture || settingsPending || statusPending || !!safety?.generating;
+  ui.unlockCost.disabled = busy || !!generationActive || !!gesture || settingsPending || statusPending || !!safety?.generating;
   if (safety) {
     ui.paid.checked = safety.allow_paid;
     ui.dryRun.checked = safety.inpaint_dry_run;
   }
+  ui.clearPoolOnReplace.checked = appConfig?.clear_pool_on_replace ?? true;
   ui.writeMode.textContent = !safety ? "" : safety.inpaint_dry_run ? t("settings.dry_run_active") : t("settings.write_active");
-  const canWrite = !busy && !settingsPending && !needsReload && !!source && !!safety && !!appConfig?.backup_dir_configured;
+  const canWrite = !busy && !gesture && !settingsPending && !needsReload &&
+    !!source && !!safety && !!appConfig?.backup_dir_configured;
+  const canWriteIdle = canWrite && !generationActive;
   renderSettings();
-  ui.undoFile.disabled = !canWrite || !(item?.can_undo_previous ?? item?.has_backup);
-  ui.undoOriginal.disabled = !canWrite || !item?.has_backup;
+  ui.undoFile.disabled = !canWriteIdle || !(item?.can_undo_previous ?? item?.has_backup);
+  ui.undoOriginal.disabled = !canWriteIdle || !item?.has_backup;
+  ui.applyBase.disabled = !canWrite || !baseCandidate ||
+    (!!generationActive && generationActive.version !== selectionVersion);
   ui.before.disabled = results.length === 0;
-  ui.candidateZoom.disabled = !resultRegion?.focusRect;
-  const canUseBase = !busy && !needsReload && !!source && !gesture;
-  for (const { apply, useBase } of candidateViews) {
-    apply.disabled = !canWrite;
+  ui.candidateZoom.disabled = !results.some(candidate => candidate.region?.focusRect);
+  const canEditPool = !busy && !generationActive && !gesture;
+  ui.clearPool.disabled = !canEditPool || results.length === 0;
+  const canUseBase = canEditPool && !needsReload && !!source;
+  for (const { apply, useBase, remove, preview } of candidateViews) {
+    apply.disabled = !canWriteIdle;
     useBase.disabled = !canUseBase;
+    remove.disabled = !canEditPool;
+    preview.disabled = !!generationActive;
   }
   ui.lightboxUseBase.disabled = !canUseBase || results.length === 0;
-  ui.lightboxApply.disabled = !canWrite || results.length === 0 || !!gesture;
+  ui.lightboxApply.disabled = !canWriteIdle || results.length === 0;
   const cost = quote?.estimated_anlas;
-  ui.generate.disabled = busy || settingsPending || statusPending || needsReload || !!gesture || !source || !maskPresent || cost === undefined ||
-    !status?.nai_configured || status.generating || status.cost_locked ||
-    status.anlas_balance == null || cost > status.anlas_balance ||
-    cost > status.request_anlas_cap || cost + status.session_anlas_spent > status.session_anlas_cap ||
-    (cost > 0 && !status.allow_paid);
+  ui.generate.disabled = busy || settingsPending || statusPending || needsReload || !!gesture || !source ||
+    !maskPresent || cost === undefined || !status?.nai_configured || status.generating || status.cost_locked ||
+    (generationActive && generationActive.version !== selectionVersion) || (cost > 0 && !status.allow_paid) ||
+    generationQueue.length >= maxQueuedGenerations || !fitsAnlas(cost, reservedAnlas());
+  const queued = generationQueue.length;
+  eirI18n.bind(ui.generate, () => t(!generationActive ? "generation.generate"
+    : queued ? "generation.running_queued" : "generation.running", { count: queued }));
+  ui.cancelQueued.hidden = queued === 0;
   for (const button of buttons("samples")) {
     const value = Number(button.dataset.samples);
     button.disabled = value > maxSamples;
@@ -285,14 +303,14 @@ function renderItems() {
     { count: items.length.toLocaleString(eirI18n.language) }));
 }
 
-async function loadItems(id, preferredItem, refresh = false) {
+async function loadItems(id, preferredItem, refresh = false, keepPool = false) {
   const version = ++itemRequestVersion;
   folderId = id;
   folderOptions();
   items = [];
   foldersTruncated = false;
   renderItems();
-  await selectImage(-1, true);
+  await selectImage(-1, true, keepPool);
   if (!id) return;
   eirI18n.bind(ui.itemCount, () => t("library.loading_items"));
   try {
@@ -302,21 +320,21 @@ async function loadItems(id, preferredItem, refresh = false) {
     foldersTruncated = data.folders_truncated === true;
     renderItems();
     const position = items.findIndex(item => item.item_id === preferredItem);
-    await selectImage(items.length ? Math.max(0, position) : -1, true);
+    await selectImage(items.length ? Math.max(0, position) : -1, true, keepPool && position >= 0);
     if (!items.length && !foldersTruncated) eirI18n.bind(ui.canvasHint, () => t("library.empty"));
   } catch (error) {
     if (version !== itemRequestVersion) return;
+    if (keepPool) clearResults(true);
     eirI18n.bind(ui.itemCount, () => t("library.item_error"));
     feedback(error.message, true);
   }
 }
 
-function clearResults() {
+function clearResults(discard = false) {
+  if (discard) discardCandidateIds(results.map(candidate => candidate.candidate_id));
   closeLightbox();
   results = [];
-  resultRegion = null;
   candidateViews = [];
-  beforePending = false;
   releaseResultUrls();
   ui.before.checked = false;
   ui.candidates.replaceChildren();
@@ -326,8 +344,51 @@ function clearResults() {
 function releaseResultUrls() {
   for (const url of candidateUrls.values()) URL.revokeObjectURL(url);
   candidateUrls.clear();
-  if (beforeUrl) URL.revokeObjectURL(beforeUrl);
-  beforeUrl = "";
+  releaseBeforeFrames(true);
+}
+
+function releaseBeforeFrames(all = false) {
+  for (const frame of beforeFrames) {
+    if (!all && results.some(candidate => candidate.frame === frame)) continue;
+    URL.revokeObjectURL(frame.url);
+    frame.url = "";
+    beforeFrames.delete(frame);
+  }
+}
+
+function discardCandidateIds(ids) {
+  if (!ids.length) return Promise.resolve();
+  if (generationActive?.version === selectionVersion) {
+    for (const id of ids) generationActive.discard.add(id);
+    return Promise.resolve();
+  }
+  return eirIpc.invoke("discard_candidates", { candidate_ids: ids }).catch(error => reportError(error));
+}
+
+function removeResults(removed) {
+  const selected = lightboxView && results[lightboxIndex];
+  if (selected && removed.has(selected.candidate_id)) closeLightbox();
+  results = results.filter(candidate => {
+    if (!removed.has(candidate.candidate_id)) return true;
+    const url = candidateUrls.get(candidate);
+    if (url) URL.revokeObjectURL(url);
+    candidateUrls.delete(candidate);
+    return false;
+  });
+  if (lightboxView) lightboxIndex = results.indexOf(selected);
+  releaseBeforeFrames();
+}
+
+async function discardResults(candidates) {
+  if (busy || generationActive || gesture) return;
+  const removed = new Set(candidates.map(candidate => candidate.candidate_id));
+  await withBusy(async () => {
+    const ids = [...removed].filter(id => id !== baseCandidate?.candidate_id);
+    if (ids.length) await eirIpc.invoke("discard_candidates", { candidate_ids: ids });
+    removeResults(removed);
+    renderCandidates();
+    if (results.length === 0) ui.before.checked = false;
+  });
 }
 
 function resetLayers(width, height) {
@@ -342,12 +403,15 @@ function resetLayers(width, height) {
 
 function resetEditor() {
   resetLayers(1, 1);
+  baseFrame = null;
   ui.original.width = 1;
   ui.original.height = 1;
   gesture = null;
   ui.viewport.classList.remove("panning");
   ui.imageStack.hidden = true;
   ui.canvasHint.hidden = false;
+  brushPointer = null;
+  updateBrushCursor();
 }
 
 function hasStrokes() {
@@ -398,6 +462,7 @@ function drawBase(image) {
   ui.original.width = image.width;
   ui.original.height = image.height;
   original.drawImage(image, 0, 0);
+  baseFrame = null;
 }
 
 async function switchBase(blob, candidate) {
@@ -410,31 +475,42 @@ async function switchBase(blob, candidate) {
   } finally {
     image.close?.();
   }
+  const previous = baseCandidate;
+  const detached = previous && !results.includes(previous);
   baseCandidate = candidate;
   resetLayers(source.width, source.height);
-  clearResults();
+  cancelQueued();
+  closeLightbox();
+  if (!candidate) clearResults(true);
+  if (detached && previous !== candidate) {
+    await discardCandidateIds([previous.candidate_id]);
+  }
   setTool("mask");
   scheduleEstimate();
   ui.viewport.focus({ preventScroll: true });
 }
 
 function useCandidateAsBase(candidate) {
-  if (!source || needsReload || !results.includes(candidate)) return;
+  if (!source || generationActive || needsReload || !results.includes(candidate)) return;
   return withBusy(async () => {
     await switchBase(await eirIpc.candidateImage(candidate.candidate_id), candidate);
   });
 }
 
-async function selectImage(position, force = false) {
+async function selectImage(position, force = false, keepPool = false) {
   if (!force && (busy || position < 0 || position >= items.length || position === index ||
       !confirmDiscard("discard.switch_image"))) return;
+  cancelQueued();
+  if (!keepPool) {
+    if (baseCandidate && !results.includes(baseCandidate)) discardCandidateIds([baseCandidate.candidate_id]);
+    clearResults(true);
+  }
   const version = ++selectionVersion;
   index = position;
   const item = items[index];
   source = null;
   baseCandidate = null;
   needsReload = false;
-  clearResults();
   resetEditor();
   feedback();
   eirI18n.bind(ui.imageTitle, () => item?.name || t("editor.title"));
@@ -482,6 +558,7 @@ function layoutImage() {
   ui.imageStack.style.width = source.width * fit * zoom + "px";
   ui.imageStack.style.height = source.height * fit * zoom + "px";
   ui.imageStack.style.transform = "translate(-50%, -50%) translate(" + pan.x + "px, " + pan.y + "px)";
+  updateBrushCursor();
 }
 
 function fitImage() {
@@ -490,10 +567,15 @@ function fitImage() {
   layoutImage();
 }
 
-function changeZoom(factor) {
+function changeZoom(factor, anchor) {
   if (!source || busy || gesture) return;
-  zoom = Math.min(8, Math.max(1, zoom * factor));
-  if (zoom === 1) pan = { x: 0, y: 0 };
+  const next = Math.min(8, Math.max(1, zoom * factor));
+  const ratio = next / zoom;
+  const viewport = ui.viewport.getBoundingClientRect();
+  const x = anchor ? anchor.clientX - viewport.left - ui.viewport.clientLeft - ui.viewport.clientWidth / 2 : 0;
+  const y = anchor ? anchor.clientY - viewport.top - ui.viewport.clientTop - ui.viewport.clientHeight / 2 : 0;
+  pan = { x: x - (x - pan.x) * ratio, y: y - (y - pan.y) * ratio };
+  zoom = next;
   layoutImage();
 }
 
@@ -510,6 +592,7 @@ function updateBrush() {
   ui.brush.value = layers[activeLayer].size;
   ui.brushLabel.textContent = t(activeLayer === "mask" ? "editor.mask_brush" : "editor.paint_brush");
   ui.brushValue.value = ui.brush.value + " px";
+  updateBrushCursor();
 }
 
 function changeBrush(size) {
@@ -517,14 +600,28 @@ function changeBrush(size) {
   updateBrush();
 }
 
-function point(event) {
-  const rect = ui.imageStack.getBoundingClientRect();
+function point(event, rect = ui.imageStack.getBoundingClientRect()) {
   return { x: (event.clientX - rect.left) * source.width / rect.width,
     y: (event.clientY - rect.top) * source.height / rect.height };
 }
 
 function inside(p) {
   return p.x >= 0 && p.y >= 0 && p.x < source.width && p.y < source.height;
+}
+
+function updateBrushCursor() {
+  ui.brushCursor.hidden = true;
+  if (!source || !brushPointer || tool === "picker" || space || gesture?.pan || brushPointer.altKey) return;
+  const viewport = ui.viewport.getBoundingClientRect();
+  const x = brushPointer.clientX - viewport.left - ui.viewport.clientLeft;
+  const y = brushPointer.clientY - viewport.top - ui.viewport.clientTop;
+  if (x < 0 || y < 0 || x >= ui.viewport.clientWidth || y >= ui.viewport.clientHeight) return;
+  const rect = ui.imageStack.getBoundingClientRect();
+  if (!inside(point(brushPointer, rect))) return;
+  const size = (gesture?.stroke?.size ?? layers[activeLayer].size) * rect.width / source.width;
+  Object.assign(ui.brushCursor.style, { left: x + "px", top: y + "px", width: size + "px", height: size + "px" });
+  ui.brushCursor.dataset.eraser = tool === "eraser";
+  ui.brushCursor.hidden = false;
 }
 
 function pickColor(p) {
@@ -592,10 +689,13 @@ function beginGesture(event) {
   }
   ui.viewport.setPointerCapture(event.pointerId);
   event.preventDefault();
+  updateBrushCursor();
   updateControls();
 }
 
 function moveGesture(event) {
+  if (event.pointerType === "mouse" || event.pointerType === "pen") brushPointer = event;
+  updateBrushCursor();
   if (gesture?.id !== event.pointerId) return;
   if (gesture.pan) {
     pan = { x: event.clientX - gesture.x, y: event.clientY - gesture.y };
@@ -613,6 +713,8 @@ function endGesture(event) {
   const level = gesture.layer;
   gesture = null;
   ui.viewport.classList.remove("panning");
+  if (event.type === "pointercancel") brushPointer = null;
+  updateBrushCursor();
   if (level === "mask") updateMask();
   updateControls();
 }
@@ -671,12 +773,6 @@ function makeFocusRect(bbox, width, height) {
   return { x, y, w, h };
 }
 
-function requestEstimate(input) {
-  const body = { ...identity(), ...input };
-  if (input.crop) body.mask_png = maskPayload();
-  return eirIpc.invoke("estimate_inpaint", body);
-}
-
 function showEstimate(result) {
   const cost = result.estimated_anlas;
   ui.estimate.dataset.paid = cost > 0;
@@ -684,8 +780,7 @@ function showEstimate(result) {
     const terms = t(cost === 0 ? "estimate.opus" : result.opus_discount ? "estimate.discount" : "estimate.no_discount");
     const parts = [t("estimate.summary", { cost, terms, width: result.width, height: result.height, samples: result.max_n_samples })];
     if (cost > 0 && status && !status.allow_paid) parts.push(t("estimate.paid"));
-    if (status && (cost > status.anlas_balance || cost > status.request_anlas_cap ||
-        cost + status.session_anlas_spent > status.session_anlas_cap)) parts.push(t("estimate.budget"));
+    if (status && !fitsAnlas(cost, reservedAnlas())) parts.push(t("estimate.budget"));
     return parts.join(" · ");
   });
 }
@@ -798,9 +893,10 @@ function changeSetting(control, field, confirmation) {
     updateControls();
     return;
   }
-  withBusy(async () => {
+  return withBusy(async () => {
     const updated = await eirIpc.invoke("update_nai_settings", { [field]: checked });
     mergeSafety(updated);
+    if (field === "clear_pool_on_replace") return;
     await refreshStatus();
     if (quote) showEstimate(quote);
   });
@@ -849,10 +945,11 @@ function createPreview(container) {
 }
 
 function showCandidate(view, position, before, zoomed) {
-  const showBefore = before && !!beforeUrl;
-  view(showBefore ? beforeUrl : candidateUrls.get(results[position]),
+  const candidate = results[position];
+  const showBefore = before && !!candidate.frame?.url;
+  view(showBefore ? candidate.frame.url : candidateUrls.get(candidate),
     t(showBefore ? "candidate.before" : "candidate.after", { number: position + 1 }),
-    zoomed ? resultRegion?.focusRect : null);
+    zoomed ? candidate.region?.focusRect : null);
 }
 
 function renderCandidatePreviews() {
@@ -879,40 +976,49 @@ function renderCandidates() {
     const apply = document.createElement("button");
     apply.type = "button";
     apply.addEventListener("click", () => mutateFile("apply", { candidate_id: candidate.candidate_id }));
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.addEventListener("click", () => discardResults([candidate]));
     const actions = document.createElement("div");
     actions.className = "candidate-actions";
-    actions.append(useBase, apply);
+    actions.append(useBase, apply, remove);
     card.append(title, preview, actions);
     cards.push(card);
-    return { view, apply, useBase, title, preview };
+    return { view, apply, useBase, remove, title, preview };
   });
   ui.candidates.replaceChildren(...cards);
   translateCandidates();
-  const batch = results;
-  for (const candidate of batch) loadCandidatePreview(batch, candidate);
+  for (const candidate of results) loadCandidatePreview(candidate);
+  if (ui.before.checked) updateBefore();
   updateControls();
 }
 
 function translateCandidates() {
-  for (const [i, { title, preview, useBase, apply }] of candidateViews.entries()) {
+  for (const [i, { title, preview, useBase, apply, remove }] of candidateViews.entries()) {
     title.textContent = t("candidate.number", { number: i + 1 });
     preview.setAttribute("aria-label", t("candidate.enlarge", { number: i + 1 }));
     useBase.textContent = t("candidate.use_base");
     apply.textContent = t("candidate.apply");
+    remove.textContent = t("candidate.remove");
+    remove.setAttribute("aria-label", t("candidate.remove_number", { number: i + 1 }));
   }
   renderCandidatePreviews();
   renderLightbox();
 }
 
-async function loadCandidatePreview(batch, candidate) {
+async function loadCandidatePreview(candidate) {
+  if (candidateUrls.has(candidate) || pendingPreviews.has(candidate)) return;
+  pendingPreviews.add(candidate);
   try {
     const blob = await eirIpc.candidateImage(candidate.candidate_id);
-    if (leaving || batch !== results) return;
+    if (leaving || !results.includes(candidate)) return;
     candidateUrls.set(candidate, URL.createObjectURL(blob));
     renderCandidatePreviews();
     renderLightbox();
   } catch (error) {
-    if (!leaving && batch === results) reportError(error);
+    if (!leaving && results.includes(candidate)) reportError(error);
+  } finally {
+    pendingPreviews.delete(candidate);
   }
 }
 
@@ -922,17 +1028,17 @@ function renderLightbox() {
   ui.lightboxTitle.textContent = t("candidate.position", { number: position + 1, total: results.length });
   ui.lightboxPrevious.disabled = position === 0;
   ui.lightboxNext.disabled = position === results.length - 1;
+  ui.lightboxZoom.disabled = !results[position].region?.focusRect;
   showCandidate(lightboxView, position, ui.lightboxBefore.checked, ui.lightboxZoom.checked);
 }
 
 function openLightbox(position, opener) {
-  if (gesture || ui.candidateDialog.open || !results[position]) return;
+  if (gesture || generationActive || ui.candidateDialog.open || !results[position]) return;
   releaseSpace();
   lightboxIndex = position;
   lightboxOpener = opener;
   lightboxView = createPreview(ui.lightboxPreview);
   ui.lightboxZoom.checked = ui.candidateZoom.checked;
-  ui.lightboxZoom.disabled = !resultRegion?.focusRect;
   ui.lightboxBefore.checked = ui.before.checked;
   ui.lightboxFeedback.textContent = "";
   ui.candidateDialog.showModal();
@@ -952,7 +1058,7 @@ function stepLightbox(offset) {
   const next = lightboxIndex + offset;
   if (!ui.candidateDialog.open || !results[next]) return;
   lightboxIndex = next;
-  renderLightbox();
+  return updateBefore();
 }
 
 function handleLightboxKey(event) {
@@ -967,96 +1073,158 @@ function handleLightboxKey(event) {
   } else stepLightbox(event.key === "ArrowLeft" ? -1 : 1);
 }
 
-function buildBeforeUrl() {
-  return new Promise((resolve, reject) => {
-    ui.original.toBlob(blob => blob ? resolve(URL.createObjectURL(blob)) : reject(new Error(t("candidate.prepare_before_error"))));
-  });
-}
-
-function wantsBefore() {
-  return ui.before.checked || (ui.candidateDialog.open && ui.lightboxBefore.checked);
+function currentBeforeFrame() {
+  baseFrame ??= {
+    blob: new Promise(resolve => ui.original.toBlob(resolve)).catch(() => null),
+    url: "",
+  };
+  return baseFrame;
 }
 
 async function updateBefore() {
   renderCandidatePreviews();
   renderLightbox();
-  if (!wantsBefore() || beforeUrl || beforePending) return;
-  const batch = results;
-  beforePending = true;
-  ui.lightboxFeedback.textContent = "";
-  try {
-    const url = await buildBeforeUrl();
-    if (leaving || batch !== results) {
-      URL.revokeObjectURL(url);
-      return;
+  const requested = [...(ui.before.checked ? results : [])];
+  if (lightboxView && ui.lightboxBefore.checked) requested.push(results[lightboxIndex]);
+  const frames = new Set(requested.map(candidate => candidate.frame ??= currentBeforeFrame()));
+  let failed = false;
+  await Promise.all([...frames].map(async frame => {
+    if (frame.url) return;
+    const blob = await frame.blob;
+    if (leaving || !results.some(candidate => candidate.frame === frame)) return;
+    if (!blob) failed = true;
+    else if (!frame.url) {
+      frame.url = URL.createObjectURL(blob);
+      beforeFrames.add(frame);
     }
-    beforeUrl = url;
-  } catch {
-    if (batch !== results || !wantsBefore()) return;
-    ui.before.checked = false;
-    ui.lightboxBefore.checked = false;
+  }));
+  if (failed) {
+    const visible = lightboxView && results[lightboxIndex];
+    if (ui.before.checked) ui.before.checked = false;
+    if (visible && frames.has(visible.frame)) ui.lightboxBefore.checked = false;
     const message = t("candidate.before_error");
     ui.lightboxFeedback.textContent = message;
     feedback(message, true);
-  } finally {
-    if (batch === results) beforePending = false;
   }
   renderCandidatePreviews();
   renderLightbox();
 }
 
+function reservedAnlas() {
+  return generationQueue.reduce((total, job) => total + job.cost, generationActive?.cost ?? 0);
+}
+
+function fitsAnlas(cost, reserved) {
+  return status?.anlas_balance != null && cost <= status.request_anlas_cap &&
+    cost + reserved <= status.anlas_balance &&
+    cost + reserved + status.session_anlas_spent <= status.session_anlas_cap;
+}
+
+function cancelQueued() {
+  generationQueue.length = 0;
+}
+
 function generate() {
-  if (ui.generate.disabled) return;
-  return withBusy(async () => {
-    ui.generate.textContent = t("generation.preparing");
+  if (ui.generate.disabled || ui.candidateDialog.open || ui.settingsDialog.open) return;
+  const cost = quote.estimated_anlas;
+  const input = options();
+  if (cost > 0 && !window.confirm(t("generation.confirm_paid", { cost, count: input.n_samples }))) return;
+  try {
+    const id = identity();
+    const mask = maskPayload();
+    const { width, height } = source;
+    const maskBbox = findMaskBbox(layers.mask.context.getImageData(0, 0, width, height).data, width, height);
+    const region = { maskBbox, focusRect: makeFocusRect(maskBbox, width, height) };
+    const estimate = { ...id, ...input };
+    if (input.crop) estimate.mask_png = mask;
+    const body = { ...id, ...input, prompt: ui.prompt.value,
+      negative_prompt: ui.negative.disabled ? "" : ui.negative.value,
+      mask_png: mask, expected_sha256: source.sha, allow_paid: cost > 0, max_anlas: cost };
+    if (layers.paint.history.length && !layers.paint.history.at(-1).clear) body.underpaint_png = png(ui.paint);
+    if (baseCandidate) body.base_candidate_id = baseCandidate.candidate_id;
+    generationQueue.push({ cost, body, estimate, version: selectionVersion, region,
+      frame: currentBeforeFrame(), discard: new Set() });
+    if (generationActive) updateControls();
+    else return startGenerationDrain();
+  } catch (error) {
+    reportError(error);
+  }
+}
+
+function startGenerationDrain() {
+  const drain = drainGenerations();
+  generationDrain = drain;
+  return drain.finally(() => {
+    if (generationDrain === drain) generationDrain = null;
+  });
+}
+
+async function drainGenerations() {
+  feedback();
+  while (generationQueue.length && !busy && !leaving) {
+    const job = generationQueue.shift();
+    generationActive = job;
+    updateControls();
     try {
-      const input = options();
-      // Re-check before asking for consent. The server re-checks with a fresh subscription
-      // and rejects any price above the exact amount accepted for this click.
-      const current = await requestEstimate(input);
-      quote = current;
-      showEstimate(current);
-      const cost = current.estimated_anlas;
-      if (cost > 0 && !status?.allow_paid) {
-        feedback(t("generation.requires_paid"), true);
-        return;
+      if (needsReload || !status?.nai_configured || status.generating || status.cost_locked ||
+          !fitsAnlas(job.cost, reservedAnlas() - job.cost) || (job.cost > 0 && !status.allow_paid)) {
+        throw new Error(t("generation.queue_budget"));
       }
-      if (cost > 0 && !window.confirm(t("generation.confirm_paid", { cost, count: samples }))) return;
-      const { width, height } = source;
-      const maskBbox = findMaskBbox(layers.mask.context.getImageData(0, 0, width, height).data, width, height);
-      const focusRect = makeFocusRect(maskBbox, width, height);
-      const body = { ...identity(), ...input, prompt: ui.prompt.value,
-        negative_prompt: ui.negative.disabled ? "" : ui.negative.value,
-        mask_png: maskPayload(), expected_sha256: source.sha,
-        allow_paid: cost > 0, max_anlas: cost };
-      if (layers.paint.history.length && !layers.paint.history.at(-1).clear) body.underpaint_png = png(ui.paint);
-      if (baseCandidate) body.base_candidate_id = baseCandidate.candidate_id;
-      ui.generate.textContent = t("generation.running");
-      const reply = await eirIpc.invoke("generate_inpaint", body);
-      clearResults();
-      results = reply.candidates;
-      resultRegion = { maskBbox, focusRect };
+      // The click approved an upper bound. Rust also checks the live price and balance.
+      const current = await eirIpc.invoke("estimate_inpaint", job.estimate);
+      if (job.version !== selectionVersion) continue;
+      if (current.estimated_anlas > job.cost) throw new Error(eirIpc.message({ code: "estimate_increased" }));
+      const reply = await eirIpc.invoke("generate_inpaint", job.body);
+      if (job.version !== selectionVersion) {
+        for (const candidate of reply.candidates) job.discard.add(candidate.candidate_id);
+        continue;
+      }
+      if (reply.retained_candidate_ids) {
+        const retained = new Set(reply.retained_candidate_ids);
+        removeResults(new Set(results.filter(candidate => !retained.has(candidate.candidate_id))
+          .map(candidate => candidate.candidate_id)));
+      }
+      results.push(...reply.candidates.map(candidate => ({ ...candidate, region: job.region, frame: job.frame })));
       renderCandidates();
       eirI18n.bind(ui.charge, () => reply.actual_anlas == null
         ? t("generation.actual_unknown") : t("generation.actual", { cost: reply.actual_anlas }));
       if (reply.warning?.code === "candidate_archive_failed") {
         feedback(t("generation.archive_error"), true);
       }
+    } catch (error) {
+      cancelQueued();
+      if (job.version === selectionVersion) reportError(error);
     } finally {
-      ui.generate.textContent = t("generation.generate");
       await refreshStatus();
-      scheduleEstimate();
+      while (job.discard.size) {
+        const candidate_ids = [...job.discard];
+        job.discard.clear();
+        await eirIpc.invoke("discard_candidates", { candidate_ids }).catch(error => reportError(error));
+      }
+      generationActive = null;
     }
-  });
+  }
+  scheduleEstimate();
 }
 
-function mutateFile(operation, params) {
-  if (busy || settingsPending || !source || !(status ?? appConfig) || needsReload || !appConfig?.backup_dir_configured) return;
+async function mutateFile(operation, params) {
+  const replacingBase = operation === "apply" && params.candidate_id === baseCandidate?.candidate_id;
+  if (busy || gesture || (generationActive && (!replacingBase || generationActive.version !== selectionVersion)) ||
+      settingsPending || !source || !(status ?? appConfig) || needsReload ||
+      !appConfig?.backup_dir_configured) return;
   if (operation === "undo" && !confirmDiscard("discard.undo")) return;
-  return withBusy(async () => {
+  await withBusy(async () => {
+    if (generationDrain) await generationDrain;
+    if (needsReload) return;
     const id = identity();
     const reply = await eirIpc.invoke(operation === "apply" ? "apply_candidate" : "undo_item", { ...id, ...params });
-    if (!reply.record.dry_run) await loadItems(id.folder_id, id.item_id, true);
+    if (!reply.record.dry_run) {
+      const keepPool = operation === "apply" && !(reply.pool_cleared ?? appConfig.clear_pool_on_replace ?? true);
+      if (keepPool && baseCandidate && !results.includes(baseCandidate)) {
+        await discardCandidateIds([baseCandidate.candidate_id]);
+      }
+      await loadItems(id.folder_id, id.item_id, true, keepPool);
+    }
     const record = reply.record;
     const item = record.item_name + "." + record.item_ext;
     const key = operation === "apply" ? (record.dry_run ? "mutation.would_replace" : "mutation.replaced")
@@ -1069,6 +1237,7 @@ function mutateFile(operation, params) {
     ui.feedback.classList.toggle("error", false);
     await refreshStatus();
   });
+  if (generationQueue.length) return startGenerationDrain();
 }
 
 async function loadPrompt() {
@@ -1127,16 +1296,23 @@ new ResizeObserver(layoutImage).observe(ui.viewport);
 ui.fit.addEventListener("click", () => { if (!gesture) fitImage(); });
 ui.restoreEagleBase.addEventListener("click", () => {
   if (ui.restoreEagleBase.disabled || !baseCandidate) return;
-  if ((hasStrokes() || results.length) && !confirmDiscard("discard.restore_base")) return;
+  if ((hasStrokes() || results.some(candidate => candidate !== baseCandidate)) &&
+      !confirmDiscard("discard.restore_base")) return;
   return withBusy(() => switchBase(source.blob, null));
 });
 ui.zoomIn.addEventListener("click", () => changeZoom(1.25));
 ui.zoomOut.addEventListener("click", () => changeZoom(1 / 1.25));
 ui.viewport.addEventListener("wheel", event => {
-  if (!source || !event.ctrlKey) return;
+  if (!source || event.deltaY === 0) return;
   event.preventDefault();
-  changeZoom(event.deltaY < 0 ? 1.25 : 1 / 1.25);
+  brushPointer = event;
+  changeZoom(event.deltaY < 0 ? 1.25 : 1 / 1.25, event);
 }, { passive: false });
+ui.viewport.addEventListener("pointerenter", moveGesture);
+ui.viewport.addEventListener("pointerleave", () => {
+  brushPointer = null;
+  updateBrushCursor();
+});
 ui.viewport.addEventListener("pointerdown", beginGesture);
 ui.viewport.addEventListener("pointermove", moveGesture);
 for (const event of ["pointerup", "pointercancel", "lostpointercapture"]) {
@@ -1179,6 +1355,7 @@ document.addEventListener("keydown", event => {
   else if (key === " " && !event.target.matches("button, a, summary")) {
     space = true;
     ui.viewport.classList.add("pan");
+    updateBrushCursor();
   } else return;
   event.preventDefault();
 });
@@ -1186,6 +1363,7 @@ document.addEventListener("keydown", event => {
 function releaseSpace() {
   space = false;
   ui.viewport.classList.remove("pan");
+  updateBrushCursor();
 }
 document.addEventListener("keyup", event => { if (event.code === "Space") releaseSpace(); });
 window.addEventListener("blur", releaseSpace);
@@ -1231,6 +1409,18 @@ ui.paid.addEventListener("change", () => changeSetting(ui.paid, "allow_paid"));
 ui.dryRun.addEventListener("change", () => changeSetting(ui.dryRun, "inpaint_dry_run",
   ui.dryRun.checked ? "" : t("settings.confirm_write")));
 ui.generate.addEventListener("click", generate);
+ui.generate.addEventListener("keydown", event => {
+  if (event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault();
+});
+ui.cancelQueued.addEventListener("click", () => {
+  cancelQueued();
+  updateControls();
+});
+ui.clearPool.addEventListener("click", () => discardResults(results));
+ui.clearPoolOnReplace.addEventListener("change", () => changeSetting(ui.clearPoolOnReplace, "clear_pool_on_replace"));
+ui.applyBase.addEventListener("click", () => {
+  if (!ui.applyBase.disabled && baseCandidate) return mutateFile("apply", { candidate_id: baseCandidate.candidate_id });
+});
 ui.before.addEventListener("change", updateBefore);
 ui.candidateZoom.addEventListener("change", renderCandidatePreviews);
 ui.lightboxBefore.addEventListener("change", updateBefore);
@@ -1280,7 +1470,7 @@ ui.undoOriginal.addEventListener("click", () => mutateFile("undo", { mode: "orig
 
 function renderSettings() {
   const safety = status ?? appConfig;
-  const editable = !!appConfig && !busy && !settingsPending && !statusPending && !safety?.generating;
+  const editable = !!appConfig && !busy && !generationActive && !settingsPending && !statusPending && !safety?.generating;
   const env = appConfig?.token_source === "env";
   ui.settingsButton.disabled = !!gesture;
   ui.tokenStatus.textContent = !appConfig ? "—" : env ? t("settings.env_token")
@@ -1292,7 +1482,7 @@ function renderSettings() {
   ui.tokenClear.disabled = !editable || appConfig?.token_source !== "keyring";
   ui.backupPath.disabled = ui.backupSave.disabled = ui.backupBrowse.disabled = !editable;
   ui.settingsEagleUrl.disabled = ui.sessionCap.disabled = ui.requestCap.disabled = ui.connectionSave.disabled = !editable;
-  ui.language.disabled = busy || settingsPending || !eirI18n.languages.length;
+  ui.language.disabled = busy || !!generationActive || settingsPending || !eirI18n.languages.length;
   ui.backupGuard.hidden = !appConfig || appConfig.backup_dir_configured;
   ui.backupGuard.textContent = t("settings.backup_guard");
   ui.backupStatus.textContent = appConfig?.backup_dir_restart_required ? t("settings.restart")
@@ -1482,7 +1672,7 @@ function bindSettings() {
 
 function bindExitProtection() {
   eirIpc.onCloseRequested(event => {
-    if (busy || settingsPending) {
+    if (busy || generationActive || settingsPending) {
       event.preventDefault();
       reportError(new Error(t("window.busy")));
       return;
@@ -1496,7 +1686,7 @@ function bindExitProtection() {
     releaseResultUrls();
   }).catch(error => reportError(new Error(error.message || t("window.guard_error"))));
   window.addEventListener("beforeunload", event => {
-    if (leaving || !(busy || settingsPending || gesture || unsavedWork().length)) return;
+    if (leaving || !(busy || generationActive || settingsPending || gesture || unsavedWork().length)) return;
     event.preventDefault();
     event.returnValue = "";
   });
