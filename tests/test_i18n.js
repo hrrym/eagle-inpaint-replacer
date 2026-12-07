@@ -102,3 +102,16 @@ test("browser languages and missing translations fall back to English", async ()
   await fallback.i18n.initialize();
   assert.equal(fallback.i18n.language, "en");
 });
+
+test("each locale renders the queued count and candidate removal label", async () => {
+  const { i18n } = fixture(null, ["en"]);
+  await i18n.initialize();
+  for (const { id } of index) {
+    assert.equal(await i18n.select(id), true);
+    const catalog = read(id);
+    assert.equal(i18n.t("generation.running_queued", { count: 5 }),
+      catalog["generation.running_queued"].replace("{count}", "5"));
+    assert.equal(i18n.t("candidate.remove_number", { number: 3 }),
+      catalog["candidate.remove_number"].replace("{number}", "3"));
+  }
+});

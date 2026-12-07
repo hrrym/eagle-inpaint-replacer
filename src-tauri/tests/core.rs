@@ -384,6 +384,39 @@ fn token_store_retries_after_transient_startup_read_error() {
 }
 
 #[test]
+fn candidate_pool_caps_each_item_and_evicts_individual_unpinned_images() {
+    use eir::candidates::{Batch, Candidates, unix_now};
+    let temp = tempfile::tempdir().unwrap();
+    let store = Candidates::new(temp.path().join("cache"));
+    let batch = |item: &str, count| Batch {
+        folder_id: "folder".into(),
+        item_id: item.into(),
+        path: temp.path().join(item),
+        sha256: digest(SOURCE),
+        created: unix_now(),
+        actual_anlas: 0,
+        images: vec![Arc::from(&b"image"[..]); count],
+    };
+    let old = store.add(batch("first", 2), false).unwrap().ids;
+    let other = store.add(batch("second", 1), false).unwrap().ids;
+    for _ in 0..5 {
+        store.add(batch("first", 4), false).unwrap();
+    }
+    let recent = store
+        .add_with_base(batch("first", 3), false, Some(&old[0]))
+        .unwrap();
+    assert_eq!(recent.retained_ids.len(), 24);
+    assert!(recent.ids.iter().all(|id| recent.retained_ids.contains(id)));
+    assert!(store.get(&old[0]).is_ok());
+    assert_eq!(store.get(&old[1]).err().unwrap().status, 410);
+    assert!(store.get(&other[0]).is_ok());
+    store.discard(&recent.ids[..1]);
+    assert_eq!(store.get(&recent.ids[0]).err().unwrap().status, 410);
+    assert!(store.get(&recent.ids[1]).is_ok());
+    assert!(!temp.path().join("cache").exists());
+}
+
+#[test]
 fn candidate_lru_keeps_paid_recovery_zip_without_automatic_restore() {
     use eir::candidates::{Batch, Candidates, unix_now};
     let temp = tempfile::tempdir().unwrap();
@@ -466,7 +499,8 @@ fn capability_navigation_and_origin_are_confined() {
         .filter_map(Value::as_str)
         .filter(|permission| !permission.starts_with("allow-"))
         .collect();
-    assert_eq!(permissions.len(), 18);
+    assert_eq!(permissions.len(), 19);
+    assert!(permissions.contains(&json!("allow-discard-candidates")));
     assert_eq!(
         core_permissions,
         ["core:event:allow-listen", "core:window:allow-destroy"]
@@ -568,6 +602,60 @@ fn candidate(response: &Value) -> String {
 }
 
 #[tokio::test]
+async fn keep_pool_setting_persists_and_retained_candidates_can_replace_the_new_image() {
+    let fixture = Fixture::new().await;
+    let state = fixture.state(true);
+    assert_eq!(
+        state.get_app_config().unwrap()["clear_pool_on_replace"],
+        true
+    );
+    let updated = state
+        .update_nai_settings(UpdateSettings {
+            clear_pool_on_replace: Some(false),
+            inpaint_dry_run: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(updated["clear_pool_on_replace"], false);
+    assert_eq!(
+        fixture.state(true).get_app_config().unwrap()["clear_pool_on_replace"],
+        false
+    );
+
+    let first = candidate(&state.generate_inpaint(fixture.generate()).await.unwrap());
+    let second_reply = state.generate_inpaint(fixture.generate()).await.unwrap();
+    let second = candidate(&second_reply);
+    assert_eq!(
+        second_reply["retained_candidate_ids"],
+        json!([first, second])
+    );
+    let expected = state
+        .get_candidate_image(CandidateId {
+            candidate_id: second.clone(),
+        })
+        .unwrap();
+    let first_apply = state
+        .apply_candidate(ApplyArgs {
+            key: fixture.key(),
+            candidate_id: first,
+        })
+        .await
+        .unwrap();
+    assert_eq!(first_apply["pool_cleared"], false);
+    assert_ne!(fs::read(&fixture.original).unwrap(), SOURCE);
+    state
+        .apply_candidate(ApplyArgs {
+            key: fixture.key(),
+            candidate_id: second,
+        })
+        .await
+        .unwrap();
+    assert_eq!(fs::read(&fixture.original).unwrap(), expected);
+    assert_eq!(fixture.nai.count("POST /ai/generate-image"), 2);
+    assert_eq!(fixture.eagle.count("refreshThumbnail"), 2);
+}
+
+#[tokio::test]
 async fn generate_candidate_dry_run_apply_commit_and_undo_refresh() {
     let fixture = Fixture::new().await;
     let state = fixture.state(true);
@@ -594,6 +682,7 @@ async fn generate_candidate_dry_run_apply_commit_and_undo_refresh() {
         .await
         .unwrap();
     assert_eq!(trial["record"]["dry_run"], true);
+    assert_eq!(trial["pool_cleared"], false);
     assert_eq!(fs::read(&fixture.original).unwrap(), SOURCE);
     assert_eq!(fs::read_dir(&fixture.backup).unwrap().count(), 0);
     assert_eq!(fixture.eagle.count("refreshThumbnail"), 0);
@@ -612,6 +701,7 @@ async fn generate_candidate_dry_run_apply_commit_and_undo_refresh() {
         .await
         .unwrap();
     assert_eq!(applied["record"]["status"], "replaced");
+    assert_eq!(applied["pool_cleared"], true);
     assert_eq!(fs::read(&fixture.original).unwrap(), png);
     assert_eq!(
         state

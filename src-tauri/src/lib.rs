@@ -77,6 +77,7 @@ pub fn run() {
             generate_inpaint,
             get_candidate_image,
             apply_candidate,
+            discard_candidates,
             undo_item,
             get_app_config,
             set_backup_dir,

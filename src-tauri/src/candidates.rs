@@ -14,8 +14,9 @@ use zip::write::SimpleFileOptions;
 const TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const CAPACITY: usize = 200 * 1024 * 1024;
 const COUNT: usize = 64;
+const ITEM_COUNT: usize = 24;
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Batch {
     pub folder_id: String,
     pub item_id: String,
@@ -42,11 +43,18 @@ pub fn unix_now() -> f64 {
 
 pub struct Candidates {
     root: PathBuf,
-    entries: Mutex<VecDeque<(String, Arc<Batch>)>>,
+    entries: Mutex<VecDeque<Entry>>,
+}
+
+struct Entry {
+    id: String,
+    batch: Arc<Batch>,
+    image: Arc<[u8]>,
 }
 
 pub struct AddedBatch {
     pub ids: Vec<String>,
+    pub retained_ids: Vec<String>,
     pub archive_saved: Option<bool>,
 }
 
@@ -61,12 +69,22 @@ impl Candidates {
         }
     }
 
-    fn expire(entries: &mut VecDeque<(String, Arc<Batch>)>) {
+    fn expire(entries: &mut VecDeque<Entry>, pinned: Option<&str>) {
         let threshold = unix_now() - TTL.as_secs_f64();
-        entries.retain(|(_, batch)| batch.created > threshold);
+        entries
+            .retain(|entry| Some(entry.id.as_str()) == pinned || entry.batch.created > threshold);
     }
 
     pub fn add(&self, batch: Batch, paid: bool) -> Result<AddedBatch> {
+        self.add_with_base(batch, paid, None)
+    }
+
+    pub fn add_with_base(
+        &self,
+        mut batch: Batch,
+        paid: bool,
+        pinned: Option<&str>,
+    ) -> Result<AddedBatch> {
         if !(1..=4).contains(&batch.images.len()) || batch.size() > CAPACITY {
             return Err(AppError::new(
                 502,
@@ -76,17 +94,53 @@ impl Candidates {
         let id = uuid::Uuid::new_v4().simple().to_string();
         let archive_saved = paid.then(|| self.save_archive(&id, &batch).is_ok());
         let mut entries = self.entries.lock();
-        Self::expire(&mut entries);
-        let ids = (0..batch.images.len())
+        Self::expire(&mut entries, pinned);
+        let pinned_size = entries
+            .iter()
+            .find(|entry| Some(entry.id.as_str()) == pinned)
+            .map_or(0, |entry| entry.image.len());
+        if batch.size() + pinned_size > CAPACITY {
+            return Err(AppError::new(
+                502,
+                "Generated candidates exceed cache capacity",
+            ));
+        }
+        let ids: Vec<_> = (0..batch.images.len())
             .map(|index| format!("{id}-{index}"))
             .collect();
-        entries.push_back((id, Arc::new(batch)));
-        while entries.iter().map(|(_, b)| b.images.len()).sum::<usize>() > COUNT
-            || entries.iter().map(|(_, b)| b.size()).sum::<usize>() > CAPACITY
-        {
-            entries.pop_front();
+        let images = std::mem::take(&mut batch.images);
+        let batch = Arc::new(batch);
+        for (id, image) in ids.iter().cloned().zip(images) {
+            entries.push_back(Entry {
+                id,
+                batch: batch.clone(),
+                image,
+            });
         }
-        Ok(AddedBatch { ids, archive_saved })
+        let same_item = |entry: &Entry| entry.batch.path == batch.path;
+        let evictable = |entry: &Entry| Some(entry.id.as_str()) != pinned;
+        while entries.iter().filter(|entry| same_item(entry)).count() > ITEM_COUNT {
+            let oldest = entries
+                .iter()
+                .position(|entry| same_item(entry) && evictable(entry));
+            entries.remove(oldest.expect("pool contains evictable candidates"));
+        }
+        while entries.len() > COUNT
+            || entries.iter().map(|entry| entry.image.len()).sum::<usize>() > CAPACITY
+        {
+            let oldest = entries.iter().position(evictable);
+            entries.remove(oldest.expect("cache contains evictable candidates"));
+        }
+        let retained_ids = entries
+            .iter()
+            .filter(|entry| same_item(entry))
+            .map(|entry| entry.id.clone())
+            .collect();
+        Ok(AddedBatch {
+            ids,
+            retained_ids,
+            archive_saved,
+        })
     }
 
     fn save_archive(&self, id: &str, batch: &Batch) -> Result<()> {
@@ -124,7 +178,7 @@ impl Candidates {
 
     pub fn get(&self, id: &str) -> Result<(Arc<Batch>, Arc<[u8]>)> {
         let mut entries = self.entries.lock();
-        Self::expire(&mut entries);
+        Self::expire(&mut entries, None);
         let missing = || {
             AppError::coded(
                 410,
@@ -132,37 +186,42 @@ impl Candidates {
                 "Candidate expired or is no longer available",
             )
         };
-        let (key, index) = id.split_once('-').ok_or_else(missing)?;
-        if !valid_batch_id(key) || !matches!(index, "0" | "1" | "2" | "3") {
-            return Err(missing());
-        }
-        let index = index.parse::<usize>().map_err(|_| missing())?;
         let pos = entries
             .iter()
-            .position(|(id, _)| id == key)
-            .ok_or_else(missing)?;
-        let image = entries[pos]
-            .1
-            .images
-            .get(index)
-            .cloned()
+            .position(|entry| entry.id == id)
             .ok_or_else(missing)?;
         let entry = entries.remove(pos).ok_or_else(missing)?;
-        let batch = entry.1.clone();
+        let result = (entry.batch.clone(), entry.image.clone());
         entries.push_back(entry);
-        Ok((batch, image))
+        Ok(result)
+    }
+
+    pub fn discard(&self, ids: &[String]) {
+        self.entries.lock().retain(|entry| !ids.contains(&entry.id));
+    }
+
+    pub fn rebase_item(&self, batch: &Batch, sha256: &str) {
+        for entry in self.entries.lock().iter_mut() {
+            if entry.batch.path == batch.path && entry.batch.sha256 == batch.sha256 {
+                Arc::make_mut(&mut entry.batch).sha256 = sha256.into();
+            }
+        }
     }
 
     pub fn discard_item(&self, batch: &Batch) {
         let mut removed = Vec::new();
-        self.entries.lock().retain(|(id, old)| {
-            if old.path == batch.path && old.sha256 == batch.sha256 {
-                removed.push(id.clone());
+        self.entries.lock().retain(|entry| {
+            if entry.batch.path == batch.path && entry.batch.sha256 == batch.sha256 {
+                if let Some((id, _)) = entry.id.split_once('-') {
+                    removed.push(id.to_owned());
+                }
                 false
             } else {
                 true
             }
         });
+        removed.sort_unstable();
+        removed.dedup();
         for id in removed {
             let _ = fs::remove_file(self.root.join(format!("{id}.zip")));
         }

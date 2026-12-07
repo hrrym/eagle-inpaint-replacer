@@ -96,6 +96,8 @@ pub struct Record {
     pub backup_orig_path: Option<PathBuf>,
     pub backup_hist_path: Option<PathBuf>,
     pub can_undo: bool,
+    #[serde(skip)]
+    pub(crate) installed_sha256: Option<String>,
 }
 
 pub struct Replacer<'a> {
@@ -490,6 +492,7 @@ impl<'a> Replacer<'a> {
         } else {
             record.history_cleanup_failed = true;
         }
+        record.installed_sha256 = Some(new_checkpoint.sha256);
         record.backup_orig_path = Some(original_path);
         record.can_undo = true;
         Ok(record)
@@ -608,6 +611,7 @@ impl<'a> Replacer<'a> {
             backup_orig_path: backup.then_some(original),
             backup_hist_path: None,
             can_undo: backup,
+            installed_sha256: None,
         }
     }
 }

@@ -52,6 +52,7 @@
       <div id="temporaryBase" class="buttons" hidden>
         <span class="badge temporary-base" role="status" data-i18n="editor.temporary">Using a temporary base (unsaved)</span>
         <button id="restoreEagleBase" type="button" data-i18n="editor.restore_base">Return to Eagle original</button>
+        <button id="applyBase" type="button" class="primary" disabled data-i18n="candidate.apply_base">Replace Eagle image with this base</button>
       </div>
       <fieldset id="tools" disabled>
         <div class="buttons tool-options" aria-label="Drawing tools" data-i18n-aria-label="editor.tools">
@@ -74,6 +75,7 @@
           <canvas id="paint" aria-label="Underpaint layer" data-i18n-aria-label="editor.paint_layer"></canvas>
           <canvas id="mask" aria-label="Mask layer" data-i18n-aria-label="editor.mask_layer"></canvas>
         </div>
+        <div id="brushCursor" aria-hidden="true" hidden></div>
       </div>
       <fieldset id="layerActions" disabled>
         <div class="layer-actions">
@@ -147,7 +149,10 @@
         <textarea id="prompt" rows="3"></textarea>
         <label class="field"><span data-i18n="generation.negative">Negative prompt</span><textarea id="negative" rows="2" aria-describedby="mediumHint"></textarea></label>
         <p id="mediumHint" class="muted" hidden data-i18n="generation.medium_note">Medium uses 14 steps and Euler Ancestral. Negative prompts are disabled.</p>
-        <button class="primary" id="generate" type="button" disabled data-i18n="generation.generate">Generate candidates</button>
+        <div class="buttons">
+          <button class="primary" id="generate" type="button" disabled aria-live="polite">Generate candidates</button>
+          <button id="cancelQueued" type="button" hidden data-i18n="generation.cancel_queued">Cancel queued</button>
+        </div>
       </fieldset>
       <p id="feedback" class="feedback" role="status"></p>
       <div class="buttons recovery">
@@ -160,6 +165,7 @@
           <div class="buttons">
             <label class="check-label"><input id="before" type="checkbox" disabled> <span data-i18n="candidate.show_before">Show before</span></label>
             <label class="check-label"><input id="candidateZoom" type="checkbox" checked disabled> <span data-i18n="candidate.zoom">Focus on mask</span></label>
+            <button id="clearPool" type="button" disabled data-i18n="candidate.clear_pool">Clear pool</button>
           </div>
         </div>
         <p id="charge" class="muted" role="status"></p>
@@ -206,6 +212,7 @@
           <div class="buttons"><button id="backupBrowse" type="button" disabled><span data-i18n="settings.browse">Browse…</span></button><button id="backupSave" type="submit" disabled data-i18n="settings.save_backup">Confirm backup folder</button></div>
         </form>
         <label class="check-label"><input id="dryRun" type="checkbox" checked disabled> <span data-i18n="settings.dry_run">Preview file changes only (dry run)</span></label>
+        <label class="check-label"><input id="clearPoolOnReplace" type="checkbox" checked disabled> <span data-i18n="settings.clear_pool_on_replace">Clear candidate pool after replacing in Eagle</span></label>
       </section>
       <section class="settings-section" aria-labelledby="safetyTitle">
         <h3 id="safetyTitle" data-i18n="settings.safety">Anlas safeguards</h3>

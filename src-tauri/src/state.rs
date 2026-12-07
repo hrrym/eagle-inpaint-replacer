@@ -133,6 +133,11 @@ pub struct CandidateId {
 }
 
 #[derive(Deserialize)]
+pub struct DiscardCandidates {
+    pub candidate_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
 pub struct ApplyArgs {
     #[serde(flatten)]
     pub key: ItemKey,
@@ -158,6 +163,7 @@ pub struct UpdateSettings {
     pub confirm_anlas_increase: bool,
     pub eagle_url: Option<String>,
     pub unlock_cost_lock: Option<bool>,
+    pub clear_pool_on_replace: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -560,7 +566,10 @@ impl AppState {
 
     pub fn update_nai_settings(&self, args: UpdateSettings) -> Result<Value> {
         let _guard;
-        if args.unlock_cost_lock == Some(true) || args.anlas_limits.is_some() {
+        if args.unlock_cost_lock == Some(true)
+            || args.anlas_limits.is_some()
+            || args.clear_pool_on_replace.is_some()
+        {
             _guard = self.generation.try_lock().map_err(|_| AppError::busy())?;
         }
         if let Some(url) = &args.eagle_url {
@@ -600,6 +609,7 @@ impl AppState {
         if args.eagle_url.is_some()
             || args.anlas_limits.is_some()
             || args.unlock_cost_lock == Some(true)
+            || args.clear_pool_on_replace.is_some()
         {
             self.config.update(|config| {
                 if let Some(url) = args.eagle_url {
@@ -611,6 +621,9 @@ impl AppState {
                 }
                 if args.unlock_cost_lock == Some(true) {
                     config.cost_locked = false;
+                }
+                if let Some(value) = args.clear_pool_on_replace {
+                    config.clear_pool_on_replace = value;
                 }
             })?;
         }
@@ -632,7 +645,9 @@ impl AppState {
         }
         let mut json = as_json(&*current)?;
         json["ok"] = json!(true);
-        let eagle_url = self.config.get().eagle_url;
+        let config = self.config.get();
+        let eagle_url = config.eagle_url;
+        json["clear_pool_on_replace"] = json!(config.clear_pool_on_replace);
         json["eagle_url_restart_required"] = json!(eagle_url != self.active_eagle_url);
         json["eagle_url"] = json!(eagle_url);
         Ok(json)
@@ -826,7 +841,11 @@ impl AppState {
                 actual_anlas: actual,
                 images,
             };
-            candidates.add(batch, actual > 0 || (allowed && cost > 0))
+            candidates.add_with_base(
+                batch,
+                actual > 0 || (allowed && cost > 0),
+                input.base_candidate_id.as_deref(),
+            )
         })
         .await?;
         let candidates: Vec<_> = added
@@ -835,6 +854,7 @@ impl AppState {
             .map(|id| json!({"candidate_id":id}))
             .collect();
         let mut response = json!({"ok":true, "estimated_anlas":cost,"actual_anlas":actual,"candidates":candidates});
+        response["retained_candidate_ids"] = json!(added.retained_ids);
         if added.archive_saved == Some(false) {
             response["warning"] = json!({
                 "code": "candidate_archive_failed",
@@ -848,6 +868,14 @@ impl AppState {
         self.candidates
             .get(&id.candidate_id)
             .map(|(_, bytes)| bytes.to_vec())
+    }
+
+    pub async fn discard_candidates(&self, args: DiscardCandidates) -> Result<Value> {
+        if args.candidate_ids.len() > 64 {
+            return Err(AppError::invalid("Too many candidates to discard"));
+        }
+        self.candidates.discard(&args.candidate_ids);
+        Ok(json!({"ok":true}))
     }
 
     fn clear_charge_marker(&self) -> Result<()> {
@@ -877,10 +905,12 @@ impl AppState {
             ));
         }
         let target = self.select(&args.key, true, false, false).await?;
+        let _generation = self.generation.try_lock().map_err(|_| AppError::busy())?;
         let guard = self.mutation.clone().lock_owned().await;
         let backup = self.backup()?;
         let (batch, image) = self.candidates.get(&args.candidate_id)?;
         let dry_run = self.runtime.lock().inpaint_dry_run;
+        let clear_pool = self.config.get().clear_pool_on_replace;
         let candidates = self.candidates.clone();
         let id = args.key.item_id;
         let record = blocking(move || {
@@ -894,13 +924,20 @@ impl AppState {
                 &path,
             )?;
             let record = replacer.replace_direct(&image, &batch.path, &batch.sha256, dry_run)?;
-            if !record.dry_run {
-                candidates.discard_item(&batch);
+            if let Some(sha256) = &record.installed_sha256 {
+                if clear_pool {
+                    candidates.discard_item(&batch);
+                } else {
+                    candidates.rebase_item(&batch, sha256);
+                }
             }
             Ok(record)
         })
         .await?;
-        self.finish_mutation(&id, record).await
+        let pool_cleared = !record.dry_run && clear_pool;
+        let mut reply = self.finish_mutation(&id, record).await?;
+        reply["pool_cleared"] = json!(pool_cleared);
+        Ok(reply)
     }
 
     pub async fn undo_item(&self, args: UndoArgs) -> Result<Value> {
@@ -956,7 +993,8 @@ impl AppState {
             "backup_dir_configured":active.is_some(),"backup_dir":cfg.backup_dir,
             "backup_dir_restart_required":cfg.backup_dir != active,
             "eagle_url":cfg.eagle_url, "eagle_url_restart_required":cfg.eagle_url != self.active_eagle_url,"request_anlas_cap":safety.request_anlas_cap,"session_anlas_cap":safety.session_anlas_cap,
-            "inpaint_dry_run":safety.inpaint_dry_run,"allow_paid":safety.allow_paid,"cost_locked":safety.cost_locked}),
+            "inpaint_dry_run":safety.inpaint_dry_run,"allow_paid":safety.allow_paid,"cost_locked":safety.cost_locked,
+            "clear_pool_on_replace":cfg.clear_pool_on_replace}),
         )
     }
 

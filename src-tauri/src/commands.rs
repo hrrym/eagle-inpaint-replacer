@@ -48,6 +48,7 @@ json_command!(get_item_metadata, ItemKey);
 json_command!(get_nai_status);
 json_command!(estimate_inpaint, EstimateArgs);
 json_command!(apply_candidate, ApplyArgs);
+json_command!(discard_candidates, DiscardCandidates);
 json_command!(undo_item, UndoArgs);
 
 #[tauri::command]
