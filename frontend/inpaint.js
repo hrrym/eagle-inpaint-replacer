@@ -305,6 +305,7 @@ function renderItems() {
 
 async function loadItems(id, preferredItem, refresh = false, keepPool = false) {
   const version = ++itemRequestVersion;
+  const previousShelf = keepPool ? { items, foldersTruncated, index } : null;
   folderId = id;
   folderOptions();
   items = [];
@@ -324,7 +325,12 @@ async function loadItems(id, preferredItem, refresh = false, keepPool = false) {
     if (!items.length && !foldersTruncated) eirI18n.bind(ui.canvasHint, () => t("library.empty"));
   } catch (error) {
     if (version !== itemRequestVersion) return;
-    if (keepPool) clearResults(true);
+    if (previousShelf) {
+      ({ items, foldersTruncated } = previousShelf);
+      renderItems();
+      await selectImage(previousShelf.index, true, true);
+      if (version !== itemRequestVersion) return;
+    }
     eirI18n.bind(ui.itemCount, () => t("library.item_error"));
     feedback(error.message, true);
   }
@@ -1222,6 +1228,9 @@ async function mutateFile(operation, params) {
       const keepPool = operation === "apply" && !(reply.pool_cleared ?? appConfig.clear_pool_on_replace ?? true);
       if (keepPool && baseCandidate && !results.includes(baseCandidate)) {
         await discardCandidateIds([baseCandidate.candidate_id]);
+      }
+      if (keepPool && reply.record.can_undo) {
+        items[index].has_backup = items[index].can_undo_previous = true;
       }
       await loadItems(id.folder_id, id.item_id, true, keepPool);
     }

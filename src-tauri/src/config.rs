@@ -258,6 +258,16 @@ impl TokenStore for WindowsTokenStore {
 #[cfg(all(test, windows))]
 mod tests {
     #[test]
+    fn config_clear_pool_defaults_on_and_respects_an_explicit_opt_out() {
+        let legacy: super::Config = serde_json::from_str(r#"{"request_anlas_cap":20}"#).unwrap();
+        assert!(legacy.clear_pool_on_replace);
+        assert_eq!(legacy.request_anlas_cap, 20);
+        let opted_out: super::Config =
+            serde_json::from_str(r#"{"clear_pool_on_replace":false}"#).unwrap();
+        assert!(!opted_out.clear_pool_on_replace);
+    }
+
+    #[test]
     fn production_entry_selects_windows_native_without_reading_or_writing_credentials() {
         let entry = super::entry().unwrap();
         assert!(

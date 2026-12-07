@@ -557,9 +557,9 @@ test("changing Eagle items clears the old pool and rejects a late generation res
 test("a promoted base can replace directly and a successful replacement can keep the pool", async () => {
   const { run, ui, context, requests, responders } = await setup();
   context.createImageBitmap = async () => ({ width: 64, height: 64 });
-  responders.set("list_items", { items: [{ item_id: "current", has_backup: true }] });
+  responders.set("list_items", { httpStatus: 503 });
   responders.set("get_item_image:current", pngBytes);
-  const record = { dry_run: false, item_name: "fixture", item_ext: "png" };
+  const record = { dry_run: false, can_undo: true, item_name: "fixture", item_ext: "png" };
   responders.set("apply_candidate", { ok: true, record, pool_cleared: false });
   await new Promise(setImmediate);
   await run(`folderId = "folder"; items = [{item_id:"current"}]; index = 0; source = {width:64,height:64,sha:"old"};
@@ -570,12 +570,14 @@ test("a promoted base can replace directly and a successful replacement can keep
   assert.equal(run("baseCandidate"), null);
   assert.notEqual(run("source.sha"), "old");
   assert.equal(ui.candidates.children.length, 2);
+  assert.equal(ui.undoFile.disabled, false);
   assert.equal(requests.some(request => request.command === "generate_inpaint"), false);
   assert.deepEqual(requests.find(request => request.command === "apply_candidate").body, {
     item_id: "current", folder_id: "folder", candidate_id: "base",
   });
 
   responders.set("apply_candidate", { ok: true, record, pool_cleared: true });
+  responders.set("list_items", { items: [{ item_id: "current", has_backup: true }] });
   await run("useCandidateAsBase(results[1])");
   await ui.applyBase.handlers.click();
   assert.equal(ui.candidates.children.length, 0);
