@@ -474,6 +474,67 @@ test("the queue caps pending clicks and Cancel queued leaves the in-flight reque
   assert.equal(requests.filter(request => request.command === "generate_inpaint").length, 1);
 });
 
+test("a confirmed folder refresh cancels pending clicks even when the catalog fails", async () => {
+  const app = await setup();
+  const { ui, run, window, responders, requests } = app;
+  await new Promise(setImmediate);
+  prepareGeneration(app);
+  run('layers.mask.history.push({})');
+  let completeGeneration;
+  responders.set("generate_inpaint", () => new Promise(resolve => { completeGeneration = resolve; }));
+  const generation = ui.generate.handlers.click();
+  await new Promise(setImmediate);
+  ui.generate.handlers.click();
+  assert.equal(run("generationQueue.length"), 1);
+
+  await ui.refreshFolders.handlers.click();
+  assert.equal(run("generationQueue.length"), 1);
+  assert.equal(ui.cancelQueued.hidden, false);
+
+  let completeRefresh;
+  responders.set("get_folders", () => new Promise(resolve => { completeRefresh = resolve; }));
+  window.confirm = () => true;
+  const refresh = ui.refreshFolders.handlers.click();
+  assert.equal(run("generationQueue.length"), 0);
+  assert.equal(ui.cancelQueued.hidden, true);
+  completeGeneration(generated("current"));
+  await generation;
+  completeRefresh({ httpStatus: 503 });
+  await refresh;
+  assert.equal(requests.filter(request => request.command === "generate_inpaint").length, 1);
+  assert.equal(run("generationQueue.length"), 0);
+  assert.equal(ui.cancelQueued.hidden, true);
+  assert.equal(run("results[0].candidate_id"), "current");
+});
+
+test("reloading an image drops queued snapshots and discards a late result", async () => {
+  const app = await setup();
+  const { ui, run, context, responders, requests } = app;
+  await new Promise(setImmediate);
+  prepareGeneration(app);
+  context.createImageBitmap = async () => ({ width: 64, height: 64 });
+  responders.set("list_items", { items: [{ item_id: "current" }] });
+  responders.set("get_item_image:current", pngBytes);
+  let completeGeneration;
+  responders.set("generate_inpaint", () => new Promise(resolve => { completeGeneration = resolve; }));
+  const generation = ui.generate.handlers.click();
+  await new Promise(setImmediate);
+  ui.generate.handlers.click();
+  assert.equal(run("generationQueue.length"), 1);
+
+  run("needsReload = true; updateControls()");
+  await ui.reloadImage.handlers.click();
+  assert.equal(run("generationQueue.length"), 0);
+  assert.equal(ui.cancelQueued.hidden, true);
+  assert.equal(run("needsReload"), false);
+  completeGeneration(generated("stale-result"));
+  await generation;
+  assert.equal(requests.filter(request => request.command === "generate_inpaint").length, 1);
+  assert.equal(ui.candidates.children.length, 0);
+  assert.deepEqual(requests.filter(request => request.command === "discard_candidates").at(-1).body.candidate_ids,
+    ["stale-result"]);
+});
+
 test("paid clicks need individual consent and reserve the active and queued Anlas", async () => {
   const app = await setup();
   const { ui, run, connection, responders, requests, window } = app;
@@ -658,6 +719,17 @@ test("wheel zoom fixes the image pixel under the cursor and the brush follows zo
   ui.viewport.handlers.pointerup(moved);
   assert.equal(ui.brushCursor.hidden, false);
   assert.equal(ui.brushCursor.style.left, "120px");
+  ui.viewport.handlers.wheel({ ...moved, deltaY: 1 });
+  assert.equal(run("zoom"), 1);
+  assert.deepEqual(JSON.parse(run("JSON.stringify(pan)")), { x: 0, y: 0 });
+  assert.deepEqual(pixel(), { x: 50, y: 30 });
+  ui.zoomIn.handlers.click();
+  ui.viewport.handlers.pointerdown({ ...pointer, button: 1 });
+  ui.viewport.handlers.pointermove(moved);
+  ui.viewport.handlers.pointerup(moved);
+  ui.zoomOut.handlers.click();
+  assert.equal(run("zoom"), 1);
+  assert.deepEqual(JSON.parse(run("JSON.stringify(pan)")), { x: 0, y: 0 });
   ui.viewport.handlers.pointerleave();
   assert.equal(ui.brushCursor.hidden, true);
   ui.fit.handlers.click();

@@ -576,6 +576,7 @@ function fitImage() {
 function changeZoom(factor, anchor) {
   if (!source || busy || gesture) return;
   const next = Math.min(8, Math.max(1, zoom * factor));
+  if (next === 1) return fitImage();
   const ratio = next / zoom;
   const viewport = ui.viewport.getBoundingClientRect();
   const x = anchor ? anchor.clientX - viewport.left - ui.viewport.clientLeft - ui.viewport.clientWidth / 2 : 0;
@@ -1284,6 +1285,7 @@ ui.search.addEventListener("input", () => {
 });
 ui.refreshFolders.addEventListener("click", () => {
   if (busy || !confirmDiscard()) return;
+  cancelQueued();
   clearTimeout(folderSearchTimer);
   const selected = items[index]?.item_id;
   return withBusy(async () => {
@@ -1459,9 +1461,9 @@ ui.lightboxApply.addEventListener("click", () => {
   return mutateFile("apply", { candidate_id: candidate.candidate_id });
 });
 ui.reloadImage.addEventListener("click", () => {
-  if (needsReload && confirmDiscard()) {
-    return withBusy(() => loadItems(folderId, items[index].item_id, true));
-  }
+  if (busy || !needsReload || !confirmDiscard()) return;
+  cancelQueued();
+  return withBusy(() => loadItems(folderId, items[index].item_id, true));
 });
 function unlockCost(button) {
   if (button.disabled ||
