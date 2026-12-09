@@ -661,6 +661,8 @@ async fn generate_candidate_dry_run_apply_commit_and_undo_refresh() {
     let state = fixture.state(true);
     let metadata = state.get_item_metadata(fixture.key()).await.unwrap();
     assert_eq!(metadata["sha256"], digest(SOURCE));
+    assert_eq!(metadata["prompt"], metadata["orig_prompt"]);
+    assert_eq!(metadata["negative_prompt"], "");
     assert_eq!(
         metadata["orig_prompt"],
         "\u{65e5}\u{672c}\u{8a9e}\u{306e}\u{30d7}\u{30ed}\u{30f3}\u{30d7}\u{30c8} ☀"

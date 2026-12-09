@@ -194,6 +194,64 @@ test("source bitmap requests no color conversion and retries unsupported decode 
   ]);
 });
 
+test("load prompt prefers structured NovelAI metadata over the compatibility field", async () => {
+  const { run, ui, responders, requests } = await setup();
+  run('items = [{item_id:"current"}]; index = 0; source = {sha:"hash"};');
+  responders.set("get_item_metadata:current", {
+    sha256: "hash", orig_prompt: "old parameters", prompt: "garden\ncharacter", negative_prompt: "blur",
+  });
+  await ui.loadPrompt.handlers.click();
+  assert.equal(ui.prompt.value, "garden\ncharacter");
+  assert.equal(ui.negative.value, "blur");
+  assert.deepEqual(requests.at(-1), {
+    command: "get_item_metadata", body: { folder_id: "", item_id: "current" },
+  });
+});
+
+test("load prompt clears an empty NovelAI negative prompt while Medium keeps the control disabled", async () => {
+  const { run, ui, responders } = await setup();
+  run('items = [{item_id:"current"}]; index = 0; source = {sha:"hash"};');
+  ui.negative.value = "previous negative";
+  ui.model.value = "nai-diffusion-5-full-medium-inpainting";
+  ui.model.handlers.change();
+  responders.set("get_item_metadata:current", { sha256: "hash", prompt: "garden", negative_prompt: "" });
+  await ui.loadPrompt.handlers.click();
+  assert.equal(ui.prompt.value, "garden");
+  assert.equal(ui.negative.value, "");
+  assert.equal(ui.negative.disabled, true);
+  ui.model.value = "nai-diffusion-5-full-inpainting";
+  ui.model.handlers.change();
+  assert.equal(ui.negative.disabled, false);
+  assert.equal(ui.negative.value, "");
+});
+
+test("load prompt strips the A1111 trailer in legacy metadata", async () => {
+  const { run, ui, responders } = await setup();
+  run('items = [{item_id:"current"}]; index = 0; source = {sha:"hash"};');
+  for (const [orig_prompt, positive, negative] of [
+    ["one\r\ntwo\r\nNegative prompt: blur\r\nsmudge\r\n  Steps: 20, Seed: 42", "one\r\ntwo", "blur\r\nsmudge"],
+    ["one\nSteps: uphill\n\tSteps: 20, Seed: 42", "one\nSteps: uphill", ""],
+    ['{"prompt":"one","uc":"","negative_prompt":"ignored"}', "one", ""],
+  ]) {
+    responders.set("get_item_metadata:current", { sha256: "hash", orig_prompt });
+    await ui.loadPrompt.handlers.click();
+    assert.equal(ui.prompt.value, positive);
+    assert.equal(ui.negative.value, negative);
+  }
+});
+
+test("load prompt reports missing prompts and preserves the editor fields", async () => {
+  const { run, ui, responders } = await setup();
+  run('items = [{item_id:"current"}]; index = 0; source = {sha:"hash"};');
+  ui.prompt.value = "draft";
+  ui.negative.value = "draft negative";
+  responders.set("get_item_metadata:current", { sha256: "hash", orig_prompt: null, prompt: null });
+  await ui.loadPrompt.handlers.click();
+  assert.equal(ui.feedback.textContent, "The original image has no embedded prompt.");
+  assert.equal(ui.prompt.value, "draft");
+  assert.equal(ui.negative.value, "draft negative");
+});
+
 test("a temporary base protects navigation and restoring redraws the opened Eagle image", async () => {
   const { ui, run, context, document, window, confirmations, requests, responders } = await setup();
   const eagle = Uint8Array.of(0xff, 0xd8, 1, 2).buffer;

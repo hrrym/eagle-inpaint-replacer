@@ -501,9 +501,11 @@ impl AppState {
         blocking(move || {
             let data = fs::read(selected.path)?;
             let source = imaging::open(&data, false)?;
+            let prompts = source.prompts();
             Ok(
                 json!({"ok":true, "width":source.image.width(), "height":source.image.height(),
-                "orig_prompt":source.parameters, "sha256":digest(&data)}),
+                "orig_prompt":source.parameters, "prompt":prompts.prompt,
+                "negative_prompt":prompts.negative_prompt, "sha256":digest(&data)}),
             )
         })
         .await

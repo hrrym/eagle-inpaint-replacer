@@ -1250,6 +1250,23 @@ async function mutateFile(operation, params) {
   if (generationQueue.length) return startGenerationDrain();
 }
 
+function parseOriginalPrompt(text) {
+  try {
+    const metadata = JSON.parse(text);
+    if (metadata && typeof metadata === "object" && !Array.isArray(metadata)) {
+      const negative = [metadata.uc, metadata.negative_prompt].find(value => typeof value === "string");
+      return [typeof metadata.prompt === "string" ? metadata.prompt.trim() : "", negative?.trim() ?? ""];
+    }
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+  }
+  const steps = /^[^\S\r\n]*Steps:[^\S\r\n]*\d/m.exec(text);
+  const prompts = steps ? text.slice(0, steps.index) : text;
+  const marker = /\r?\nNegative prompt:/i.exec(prompts);
+  if (!marker) return [prompts.trim(), ""];
+  return [prompts.slice(0, marker.index).trim(), prompts.slice(marker.index + marker[0].length).trim()];
+}
+
 async function loadPrompt() {
   if (!source || busy) return;
   const version = selectionVersion;
@@ -1259,18 +1276,10 @@ async function loadPrompt() {
     if (data.sha256 !== source.sha) {
       throw Object.assign(new Error(t("error.image_conflict")), { code: "image_conflict" });
     }
-    if (!data.orig_prompt) throw new Error(t("image.no_prompt"));
-    try {
-      const metadata = JSON.parse(data.orig_prompt);
-      if (typeof metadata.prompt === "string") {
-        ui.prompt.value = metadata.prompt;
-        ui.negative.value = metadata.uc ?? metadata.negative_prompt ?? "";
-        return;
-      }
-    } catch (error) {
-      if (!(error instanceof SyntaxError)) throw error;
-    }
-    const [positive, negative = ""] = data.orig_prompt.split(/\r?\nNegative prompt:\s*/i, 2);
+    const [positive, negative] = typeof data.prompt === "string"
+      ? [data.prompt, data.negative_prompt ?? ""]
+      : parseOriginalPrompt(data.orig_prompt ?? "");
+    if (!positive) throw new Error(t("image.no_prompt"));
     ui.prompt.value = positive;
     ui.negative.value = negative;
   } catch (error) {

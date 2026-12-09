@@ -6,6 +6,11 @@ use image::{
 };
 use std::io::Cursor;
 
+mod metadata;
+#[cfg(test)]
+mod metadata_tests;
+pub use metadata::{PngTextChunk, Prompts};
+
 pub const OPUS_PIXELS: u64 = 1024 * 1024;
 pub const MAX_PIXELS: u64 = 3 * OPUS_PIXELS;
 pub const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -18,8 +23,21 @@ fn invalid_image() -> AppError {
 pub struct Source {
     pub image: DynamicImage,
     pub parameters: Option<String>,
+    pub text_chunks: Vec<PngTextChunk>,
     profile: Option<Vec<u8>>,
     color: ColorType,
+    format: ImageFormat,
+}
+
+impl Source {
+    pub fn prompts(&self) -> Prompts {
+        let stealth_image = if self.format == ImageFormat::Png {
+            self.image.as_rgba8()
+        } else {
+            None
+        };
+        metadata::read_prompts(&self.text_chunks, stealth_image)
+    }
 }
 
 pub fn open(bytes: &[u8], png_only: bool) -> Result<Source> {
@@ -72,8 +90,10 @@ pub fn open(bytes: &[u8], png_only: bool) -> Result<Source> {
     Ok(Source {
         image,
         parameters: None,
+        text_chunks: Vec::new(),
         profile,
         color,
+        format,
     })
 }
 
@@ -82,6 +102,7 @@ fn open_png(bytes: &[u8]) -> Result<Source> {
 
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND);
+    decoder.set_ignore_text_chunk(true);
     let mut png = decoder.read_info().map_err(|_| invalid_image())?;
     let info = png.info();
     if info.animation_control.is_some() {
@@ -138,23 +159,11 @@ fn open_png(bytes: &[u8]) -> Result<Source> {
     } else if input_color == PngColor::Grayscale {
         image = DynamicImage::ImageLuma8(image.into_luma8());
     }
-    let parameters = info
-        .uncompressed_latin1_text
+    let text_chunks = metadata::read_text_chunks(bytes);
+    let parameters = text_chunks
         .iter()
-        .find(|t| t.keyword == "parameters")
-        .map(|t| t.text.clone())
-        .or_else(|| {
-            info.compressed_latin1_text
-                .iter()
-                .find(|t| t.keyword == "parameters")
-                .and_then(|t| t.get_text().ok())
-        })
-        .or_else(|| {
-            info.utf8_text
-                .iter()
-                .find(|t| t.keyword == "parameters")
-                .and_then(|t| t.get_text().ok())
-        });
+        .find(|chunk| chunk.keyword == "parameters")
+        .map(|chunk| chunk.text.clone());
     let color = image.color();
     let profile = if keep_profile {
         info.icc_profile.as_ref().map(|profile| profile.to_vec())
@@ -164,8 +173,10 @@ fn open_png(bytes: &[u8]) -> Result<Source> {
     Ok(Source {
         image,
         parameters,
+        text_chunks,
         profile,
         color,
+        format: ImageFormat::Png,
     })
 }
 
@@ -216,6 +227,20 @@ pub fn encode(
     parameters: Option<&str>,
     profile: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
+    let chunks = parameters.map(|text| PngTextChunk {
+        keyword: "parameters".into(),
+        text: text.into(),
+    });
+    encode_with_text(image, chunks.as_slice(), profile)
+}
+
+fn encode_with_text(
+    image: &DynamicImage,
+    chunks: &[PngTextChunk],
+    profile: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    use png::text_metadata::{ITXtChunk, TEXtChunk};
+
     let mut bytes = Vec::new();
     let mut info = png::Info::with_size(image.width(), image.height());
     info.color_type = match image.color() {
@@ -226,19 +251,19 @@ pub fn encode(
         _ => return Err(AppError::internal()),
     };
     info.icc_profile = profile.map(std::borrow::Cow::Borrowed);
-    let mut writer = png::Encoder::with_info(&mut bytes, info).map_err(|_| AppError::internal())?;
-    if let Some(text) = parameters {
-        if text.chars().all(|c| u32::from(c) <= 255) {
-            writer
-                .add_text_chunk("parameters".into(), text.into())
-                .map_err(|_| AppError::internal())?;
-        } else {
-            writer
-                .add_itxt_chunk("parameters".into(), text.into())
-                .map_err(|_| AppError::internal())?;
+    let encoder = png::Encoder::with_info(&mut bytes, info).map_err(|_| AppError::internal())?;
+    let mut writer = encoder.write_header().map_err(|_| AppError::internal())?;
+    for chunk in chunks {
+        if !metadata::valid_keyword(&chunk.keyword) {
+            continue;
         }
+        let result = if chunk.text.chars().all(|c| u32::from(c) <= 255) {
+            writer.write_text_chunk(&TEXtChunk::new(&chunk.keyword, &chunk.text))
+        } else {
+            writer.write_text_chunk(&ITXtChunk::new(&chunk.keyword, &chunk.text))
+        };
+        result.map_err(|_| AppError::internal())?;
     }
-    let mut writer = writer.write_header().map_err(|_| AppError::internal())?;
     writer
         .write_image_data(image.as_bytes())
         .map_err(|_| AppError::internal())?;
@@ -398,9 +423,9 @@ impl Prepared {
             }
         }
         debug_assert_eq!(color, output.color());
-        encode(
+        encode_with_text(
             &output,
-            self.source.parameters.as_deref(),
+            &self.source.text_chunks,
             self.source.profile.as_deref(),
         )
     }
