@@ -910,7 +910,6 @@ dependencies = [
  "chrono",
  "crc32fast",
  "dunce",
- "fdeflate",
  "flate2",
  "image",
  "jpeg-encoder",
